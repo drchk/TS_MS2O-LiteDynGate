@@ -4,18 +4,11 @@
 # Option A IMPLEMENTED (for ETT/ECL/Traffic/Weather/ILI/...):
 #   Block-diagonal (per group) Koopman dynamics + low-rank GLOBAL coupling
 #
-# Why this matters:
-#   - Block-diag handles mostly-local channel dynamics (robust, scalable)
-#   - Low-rank global coupling captures shared factors / cross-group effects
-#   - Still stable: each block is stable CT Koopman MoE; global coupling is a
-#     low-rank residual map with small learnable gain.
-#
-# New/updated:
-#   - BlockDiagMoEStableKoopmanLowRankGlobal
-#   - eSIKAEForecaster updated to:
-#         (i) pool per-channel -> group-aggregate -> concat
-#        (ii) rollout blockdiag+global dynamics in group-latent space
-#       (iii) decode per-channel using its group's latent + optional channel emb
+# SPEED UPDATE (GPU-friendly):
+#   - Cache K = expm(A*dt) ONCE per rollout (per group x expert)
+#   - Vectorize expert application with einsum (no expert loop)
+#   - Vectorize group updates with einsum (no group loop inside horizon loop)
+#   - Compute beta once per rollout
 # ----------------------------------------------------------------------
 
 from __future__ import annotations
@@ -209,7 +202,7 @@ class stacked_NVP(nn.Module):
 
 
 # ======================================================================
-# Your original Koopman modules (kept) + eSIKAE (one-step)
+# Original Koopman modules (one-step vector model)
 # ======================================================================
 
 class LowRankK(nn.Module):
@@ -249,7 +242,7 @@ class AlphaGate(nn.Module):
             raise ValueError("mode must be 'scalar' or 'state'")
         self.mode = mode
         if mode == "scalar":
-            self.logit_alpha = nn.Parameter(torch.zeros(()))  # α≈0.5
+            self.logit_alpha = nn.Parameter(torch.zeros(()))
         else:
             self.w = nn.Parameter(torch.randn(d) / math.sqrt(d))
             self.b = nn.Parameter(torch.zeros(()))
@@ -260,11 +253,6 @@ class AlphaGate(nn.Module):
             return alpha.expand(z.shape[0], 1)
         alpha = torch.sigmoid(z @ self.w + self.b)
         return alpha.unsqueeze(-1)
-
-    def scalar(self) -> float:
-        if self.mode != "scalar":
-            raise RuntimeError("scalar() only valid in scalar mode")
-        return torch.sigmoid(self.logit_alpha).item()
 
 
 class ResidualLowRankK(nn.Module):
@@ -299,7 +287,7 @@ class ResidualLowRankK(nn.Module):
         return excess ** 2
 
 
-class eSIKAE(nn.Module):
+class eSIKAE_OneStep(nn.Module):
     """Extended Slim Invertible Koopman Auto-Encoder (one-step vector model)."""
     def __init__(
         self,
@@ -307,7 +295,7 @@ class eSIKAE(nn.Module):
         hidden_dim: int = 64,
         n_layers_encoder: int = 3,
         rank: int = 16,
-        residual: bool | str = "scalar",  # False | "scalar" | "state"
+        residual: bool | str = "scalar",
         share_coup: bool = True,
         even_odd: bool = False,
         flow: str = "RNVP",
@@ -381,7 +369,7 @@ class eSIKAE(nn.Module):
         x_samples = []
         B = z.shape[0]
         for _ in range(n_samples):
-            noise = self._base_dist.sample(torch.Size([B])).to(z.device)  # FIX
+            noise = self._base_dist.sample(torch.Size([B])).to(z.device)
             z_noisy = z + noise
             z_noisy = self._apply_latent_residual(z_noisy)
             x_samples.append(self.invertible_encoder.inverse(z_noisy))
@@ -538,7 +526,7 @@ class AttentionPool(nn.Module):
 
 
 # ======================================================================
-# Stable CT Koopman experts + MoE gate
+# Stable CT Koopman experts + MoE gate (SPEED UPDATED)
 # ======================================================================
 
 class StableCTKoopmanExpert(nn.Module):
@@ -559,14 +547,18 @@ class StableCTKoopmanExpert(nn.Module):
         return S - torch.diag(damp)
 
     def K(self, dt: float = 1.0) -> torch.Tensor:
+        # IMPORTANT: call this ONCE per rollout if possible
         return torch.matrix_exp(self.A() * dt)
-
-    def forward(self, z: torch.Tensor, dt: float = 1.0) -> torch.Tensor:
-        return z @ self.K(dt=dt).T
 
 
 class MoEStableKoopman(nn.Module):
-    """z_{t+1} = sum_i w_i(z0) * (z_t @ K_i^T)"""
+    """
+    z_{t+1} = sum_i w_i(z0) * (z_t @ K_i^T)
+
+    SPEED UPDATED:
+      - precompute Ks once per rollout
+      - vectorize expert application with einsum
+    """
     def __init__(self, d: int, n_experts: int = 4, gate_hidden: int = 128, dropout: float = 0.0):
         super().__init__()
         self.d = d
@@ -583,25 +575,35 @@ class MoEStableKoopman(nn.Module):
     def gate_weights(self, z0: torch.Tensor) -> torch.Tensor:
         return torch.softmax(self.gate(z0), dim=-1)  # (B,M)
 
-    def one_step(self, z: torch.Tensor, w: torch.Tensor, dt: float = 1.0) -> torch.Tensor:
-        outs = []
-        for expi in self.experts:
-            outs.append(expi(z, dt=dt).unsqueeze(1))  # (B,1,d)
-        Z = torch.cat(outs, dim=1)  # (B,M,d)
+    def precompute_Ks(self, dt: float = 1.0) -> torch.Tensor:
+        # (M,d,d)
+        Ks = torch.stack([expi.K(dt=dt) for expi in self.experts], dim=0)
+        return Ks
+
+    def one_step_from_KsT(self, z: torch.Tensor, w: torch.Tensor, KsT: torch.Tensor) -> torch.Tensor:
+        """
+        z:   (B,d)
+        w:   (B,M)
+        KsT: (M,d,d) = K^T per expert
+        """
+        # Z: (B,M,d)
+        Z = torch.einsum("bd,mdk->bmk", z, KsT)
         return (w.unsqueeze(-1) * Z).sum(dim=1)
 
     def rollout(self, z0: torch.Tensor, steps: int, dt: float = 1.0) -> torch.Tensor:
-        w = self.gate_weights(z0)
+        w = self.gate_weights(z0)                       # (B,M)
+        KsT = self.precompute_Ks(dt=dt).transpose(-1, -2)  # (M,d,d)
         z = z0
         zs = []
         for _ in range(steps):
-            z = self.one_step(z, w, dt=dt)
+            z = self.one_step_from_KsT(z, w, KsT)
             zs.append(z)
         return torch.stack(zs, dim=1)  # (B,H,d)
 
 
 # ======================================================================
 # OPTION A: BlockDiag (per group) MoE Koopman + Low-rank GLOBAL coupling
+# (SPEED UPDATED: vectorized groups+experts, cached Ks)
 # ======================================================================
 
 def default_groups(n_vars: int, n_groups: int) -> List[List[int]]:
@@ -626,11 +628,11 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
     Step:
       z_block_next = blockdiag(K_g)(z)
       z_next = z_block_next + beta * ( z_block_next @ (UV^T)^T )
-           where UV^T is low-rank global coupling over the concatenated space.
 
-    Efficient low-rank multiply:
-      z @ (UV^T)^T = z @ (V U^T) = (z @ V) @ U^T
-      U,V: (G*D, r)
+    SPEED UPDATED:
+      - precompute Ks for ALL groups x experts once per rollout
+      - vectorize group+expert update with einsum each step
+      - compute beta once
     """
     def __init__(
         self,
@@ -640,7 +642,7 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
         gate_hidden: int = 128,
         dropout: float = 0.0,
         global_rank: int = 8,
-        global_scale: float = 0.05,   # small by default for stability
+        global_scale: float = 0.05,
     ):
         super().__init__()
         self.d = d_per_group
@@ -661,59 +663,58 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
         self.global_scale = float(global_scale)
 
     def beta(self) -> torch.Tensor:
-        # bounded gain for safety
         return self.global_scale * torch.tanh(self.raw_beta)
 
     def _global_coupling(self, z: torch.Tensor) -> torch.Tensor:
-        # z: (B, Dtot)
-        # (z @ V) @ U^T
         return (z @ self.Vg) @ self.Ug.T
 
     def rollout(self, z0: torch.Tensor, steps: int, dt: float = 1.0) -> torch.Tensor:
         """
-        z0: (B, G*D)
-        returns: (B, H, G*D)
+        z0: (B, G*D) -> (B, H, G*D)
         """
         B, Dtot = z0.shape
         assert Dtot == self.Dtot, f"Expected z0 dim {self.Dtot}, got {Dtot}"
 
-        z = z0
         z0g = z0.view(B, self.G, self.d)
 
-        # gate weights per group conditioned on initial group state (regime-aware per group)
-        w_list = [self.blocks[g].gate_weights(z0g[:, g, :]) for g in range(self.G)]
+        # gate weights per group: (B,G,M)
+        w = torch.stack([self.blocks[g].gate_weights(z0g[:, g, :]) for g in range(self.G)], dim=1)
 
+        # precompute KsT for all groups: (G,M,d,d)
+        Ks = torch.stack([self.blocks[g].precompute_Ks(dt=dt) for g in range(self.G)], dim=0)
+        KsT = Ks.transpose(-1, -2)
+
+        b = self.beta()  # constant over rollout
+
+        z = z0
         zs = []
         for _ in range(steps):
-            zg = z.view(B, self.G, self.d)
-            next_groups = []
-            for g in range(self.G):
-                next_groups.append(self.blocks[g].one_step(zg[:, g, :], w_list[g], dt=dt).unsqueeze(1))
-            z_block = torch.cat(next_groups, dim=1).reshape(B, self.Dtot)
+            zg = z.view(B, self.G, self.d)  # (B,G,d)
 
-            # add global low-rank coupling (residual)
-            b = self.beta()
+            # apply all group experts in one go:
+            # Z: (B,G,M,d)
+            Z = torch.einsum("bgd,gmdk->bgmk", zg, KsT)
+
+            # mix experts: (B,G,d)
+            z_block_g = (w.unsqueeze(-1) * Z).sum(dim=2)
+
+            z_block = z_block_g.reshape(B, self.Dtot)
+
+            # global low-rank residual coupling
             z = z_block + b * self._global_coupling(z_block)
             zs.append(z)
 
         return torch.stack(zs, dim=1)
 
     def global_stability_reg_loss(self, rho0: float = 0.2, n_power_iters: int = 6) -> torch.Tensor:
-        """
-        Optional: penalize large operator norm of (I + beta*UV^T).
-        This is a *heuristic* safety term; you can add it to training loss.
-        """
-        # power iteration on linear map x -> x + beta*x(VU^T)
-        b = self.beta().detach()  # reg focuses on magnitude, not gradients through b
-        BETA = b
+        b = self.beta().detach()
 
-        # random vector
         v = torch.randn(self.Dtot, device=self.Ug.device, dtype=self.Ug.dtype)
         v = v / (v.norm() + 1e-9)
 
         def apply(x):
             x = x.unsqueeze(0)
-            y = x + BETA * ((x @ self.Vg) @ self.Ug.T)
+            y = x + b * ((x @ self.Vg) @ self.Ug.T)
             return y.squeeze(0)
 
         for _ in range(n_power_iters):
@@ -731,27 +732,26 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
 
 @dataclass
 class ForecastOutput:
-    mu: torch.Tensor          # (B,H,C)
-    log_sigma: torch.Tensor   # (B,H,C)
-    z0: torch.Tensor          # (B, G*D)
-    z_roll: torch.Tensor      # (B,H,G*D)
-    x_recon: Optional[torch.Tensor] = None  # (B,L,C) optional auxiliary recon
+    mu: torch.Tensor
+    log_sigma: torch.Tensor
+    z0: torch.Tensor
+    z_roll: torch.Tensor
+    x_recon: Optional[torch.Tensor] = None
 
 
 # ======================================================================
-# eSIKAEForecaster updated with OPTION A dynamics
+# eSIKAE Forecaster (Option A)  -- exported as `eSIKAE`
 # ======================================================================
 
-class eSIKAEForecaster(nn.Module):
+class eSIKAE(nn.Module):
     """
-    Forecasting model:
+    Forecasting model (Option A):
       - RevIN
       - Patchify + flow encoder (per patch per channel)
       - time_mix + var_mix
-      - pool per-channel -> aggregate per-group -> concat to z0_full
-      - OPTION A dynamics: blockdiag(group Koopman MoE) + low-rank global coupling
-      - per-channel head using its group latent (+ optional channel embedding)
-      - optional reconstruction branch
+      - pool per-channel -> aggregate per-group -> concat z0_full
+      - blockdiag(group MoE Koopman) + low-rank global coupling
+      - per-channel head with optional channel embedding
     """
     def __init__(
         self,
@@ -796,13 +796,10 @@ class eSIKAEForecaster(nn.Module):
         self.device = device
         self.use_channel_emb = bool(use_channel_emb)
 
-        # RevIN
         self.revin = RevIN(self.n_vars, affine=revin_affine).to(device)
 
-        # latent per patch token
         self.d_model = int(d_model) if d_model is not None else int(patch_len)
 
-        # optional lift/unlift if d_model != patch_len
         self.use_lift = (self.d_model != self.patch_len)
         if self.use_lift:
             self.lift = nn.Linear(self.patch_len, self.d_model)
@@ -811,7 +808,6 @@ class eSIKAEForecaster(nn.Module):
             self.lift = nn.Identity()
             self.unlift = nn.Identity()
 
-        # flow on patch vectors
         base_dist = MultivariateNormal(torch.zeros(self.d_model), torch.eye(self.d_model))
         Flow = stacked_NVP if flow_type.upper() == "RNVP" else stacked_NICE
         self.flow = Flow(
@@ -829,7 +825,6 @@ class eSIKAEForecaster(nn.Module):
             shared = blocks[0]
             setattr(self.flow, attr, nn.ModuleList([shared] * flow_layers))
 
-        # token mixing
         self.time_mix = nn.ModuleList([
             SelfAttnBlock(self.d_model, n_heads=n_heads, dropout=dropout)
             for _ in range(time_mixer_layers)
@@ -839,22 +834,18 @@ class eSIKAEForecaster(nn.Module):
             for _ in range(var_mixer_layers)
         ])
 
-        # pooling
         self.pool = AttentionPool(self.d_model)
 
-        # ---- groups ----
+        # groups
         if groups is not None:
             self.groups = [list(map(int, g)) for g in groups]
             self.n_groups = len(self.groups)
         else:
             if n_groups is None:
-                # good default across ETT/ECL/Traffic/Weather/ILI:
-                # keep groups small-ish; avoid too many groups for big C (ECL/Traffic).
                 n_groups = min(8, max(1, int(round(math.sqrt(self.n_vars)))))
             self.n_groups = int(n_groups)
             self.groups = default_groups(self.n_vars, self.n_groups)
 
-        # map each variable -> group id
         group_ids = torch.empty(self.n_vars, dtype=torch.long)
         for gid, idxs in enumerate(self.groups):
             for c in idxs:
@@ -863,7 +854,6 @@ class eSIKAEForecaster(nn.Module):
                 group_ids[c] = gid
         self.register_buffer("group_ids", group_ids, persistent=False)
 
-        # ---- Option A dynamics ----
         self.dynamics = BlockDiagMoEStableKoopmanLowRankGlobal(
             d_per_group=self.d_model,
             n_groups=self.n_groups,
@@ -874,38 +864,27 @@ class eSIKAEForecaster(nn.Module):
             global_scale=global_scale,
         ).to(device)
 
-        # channel embedding (helps a lot on ECL/Traffic)
         if self.use_channel_emb:
             self.channel_emb = nn.Embedding(self.n_vars, self.d_model)
             nn.init.normal_(self.channel_emb.weight, std=0.02)
         else:
             self.channel_emb = None
 
-        # per-channel head (mean, log_sigma)
         self.head = nn.Sequential(
             nn.LayerNorm(self.d_model),
             nn.Linear(self.d_model, 2),
         )
 
     def _encode_tokens(self, x_ctx: torch.Tensor) -> Tuple[torch.Tensor, int]:
-        """
-        x_ctx: (B,L,C) normalized
-        returns tokens: (B, C*N, D), pad_len
-        """
         patches, pad_len = patchify_nonoverlap(x_ctx, self.patch_len, pad=True)  # (B,C,N,P)
         B, C, N, P = patches.shape
-
         v = patches.reshape(B * C * N, P)
         v = self.lift(v)
-        z, _ = self.flow(v)  # (B*C*N, D)
+        z, _ = self.flow(v)
         tokens = z.view(B, C * N, self.d_model)
         return tokens, pad_len
 
     def _decode_tokens_to_context(self, tokens: torch.Tensor, pad_len: int) -> torch.Tensor:
-        """
-        Optional reconstruction of context:
-          tokens (B,C*N,D) -> flow inverse -> patches -> unpatchify -> (B,L,C)
-        """
         B, TN, D = tokens.shape
         C = self.n_vars
         N = TN // C
@@ -916,22 +895,16 @@ class eSIKAEForecaster(nn.Module):
         return unpatchify_nonoverlap(patches, pad_len=pad_len)
 
     def _mix_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
-        """
-        tokens: (B, C*N, D)
-        time-mix within each variable over N patches, then var-mix across C.
-        """
         B, TN, D = tokens.shape
         C = self.n_vars
         N = TN // C
-        x = tokens.view(B, C, N, D)  # (B,C,N,D)
+        x = tokens.view(B, C, N, D)
 
-        # time mixing per variable
         xt = x.view(B * C, N, D)
         for blk in self.time_mix:
             xt = blk(xt)
         x = xt.view(B, C, N, D)
 
-        # variate mixing per patch index
         xv = x.permute(0, 2, 1, 3).contiguous().view(B * N, C, D)
         for blk in self.var_mix:
             xv = blk(xv)
@@ -940,72 +913,55 @@ class eSIKAEForecaster(nn.Module):
         return x.view(B, C * N, D)
 
     def _pool_per_channel(self, tokens: torch.Tensor) -> torch.Tensor:
-        """
-        tokens: (B, C*N, D) -> z0_c: (B, C, D) by pooling over patches for each channel.
-        """
         B, TN, D = tokens.shape
         C = self.n_vars
         N = TN // C
-        x = tokens.view(B, C, N, D)           # (B,C,N,D)
-        x_flat = x.reshape(B * C, N, D)       # (B*C,N,D)
-        z0_flat = self.pool(x_flat)           # (B*C,D)
-        return z0_flat.view(B, C, D)          # (B,C,D)
+        x = tokens.view(B, C, N, D)
+        x_flat = x.reshape(B * C, N, D)
+        z0_flat = self.pool(x_flat)
+        return z0_flat.view(B, C, D)
 
     def _group_aggregate(self, z0_c: torch.Tensor) -> torch.Tensor:
-        """
-        z0_c: (B,C,D) -> z0_g: (B,G,D) by mean within each group.
-        """
-        B, C, D = z0_c.shape
         z0_g = []
         for idxs in self.groups:
-            zg = z0_c[:, idxs, :].mean(dim=1, keepdim=True)  # (B,1,D)
+            zg = z0_c[:, idxs, :].mean(dim=1, keepdim=True)
             z0_g.append(zg)
-        return torch.cat(z0_g, dim=1)  # (B,G,D)
+        return torch.cat(z0_g, dim=1)
 
     def forward(self, x_context: torch.Tensor, y_future: Optional[torch.Tensor] = None) -> ForecastOutput:
         assert x_context.ndim == 3 and x_context.shape[-1] == self.n_vars
         B, L, C = x_context.shape
 
-        # Normalize
         x_norm = self.revin(x_context, mode="norm")
 
-        # Patch + flow encode + mixing
-        tokens, pad_len = self._encode_tokens(x_norm)  # (B,C*N,D)
+        tokens, pad_len = self._encode_tokens(x_norm)
         tokens = self._mix_tokens(tokens)
 
-        # pool per-channel -> group aggregate -> concat
-        z0_c = self._pool_per_channel(tokens)          # (B,C,D)
-        z0_g = self._group_aggregate(z0_c)             # (B,G,D)
-        z0_full = z0_g.reshape(B, self.n_groups * self.d_model)  # (B, G*D)
+        z0_c = self._pool_per_channel(tokens)
+        z0_g = self._group_aggregate(z0_c)
+        z0_full = z0_g.reshape(B, self.n_groups * self.d_model)
 
-        # Option A rollout in group-latent space
-        z_roll_full = self.dynamics.rollout(z0_full, steps=self.horizon, dt=self.dt)  # (B,H,G*D)
-        z_roll_g = z_roll_full.view(B, self.horizon, self.n_groups, self.d_model)     # (B,H,G,D)
+        z_roll_full = self.dynamics.rollout(z0_full, steps=self.horizon, dt=self.dt)
+        z_roll_g = z_roll_full.view(B, self.horizon, self.n_groups, self.d_model)
 
-        # expand group latent to per-channel latent
-        # z_roll_var: (B,H,C,D) via group_ids indexing
-        z_roll_var = z_roll_g[:, :, self.group_ids, :]  # group_ids: (C,)
+        z_roll_var = z_roll_g[:, :, self.group_ids, :]
 
-        # optional channel embedding
         if self.channel_emb is not None:
             ch = torch.arange(self.n_vars, device=z_roll_var.device)
             emb = self.channel_emb(ch).view(1, 1, self.n_vars, self.d_model)
             z_roll_var = z_roll_var + emb
 
-        # head per channel
-        out = self.head(z_roll_var)  # (B,H,C,2)
-        mu_norm = out[..., 0]        # (B,H,C)
-        log_sigma_norm = out[..., 1].clamp(min=-10.0, max=5.0)
+        out = self.head(z_roll_var)              # (B,H,C,2)
+        mu_norm = out[..., 0]                    # (B,H,C)
+        log_sigma_norm = out[..., 1].clamp(-10.0, 5.0)
 
-        # denormalize mean + sigma using RevIN stats
         mu = self.revin(mu_norm, mode="denorm")
 
         if self.revin._last_std is None:
             raise RuntimeError("RevIN internal stats missing.")
-        std = self.revin._last_std  # (B,1,C)
+        std = self.revin._last_std
         log_sigma = log_sigma_norm + torch.log(std.squeeze(1).clamp_min(1e-6)).unsqueeze(1)
 
-        # optional reconstruction
         x_recon = None
         if self.recon_weight > 0.0:
             x_rec_norm = self._decode_tokens_to_context(tokens, pad_len=pad_len)
@@ -1041,58 +997,5 @@ class eSIKAEForecaster(nn.Module):
         return torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=weight_decay)
 
 
-# ======================================================================
-# Minimal sanity check
-# ======================================================================
-
-if __name__ == "__main__":
-    torch.manual_seed(0)
-
-    # one-step sanity
-    m0 = eSIKAE(
-        input_dim=8,
-        hidden_dim=32,
-        n_layers_encoder=2,
-        rank=4,
-        residual="scalar",
-        use_latent_residual=True,
-    )
-    x0 = torch.randn(5, 8)
-    x_pred, z, z_next = m0(x0)
-    print("[eSIKAE] x_pred shape:", x_pred.shape)
-    recon0 = m0.decode(m0.encode(x0))
-    print("[eSIKAE] initial recon MAE:", (x0 - recon0).abs().mean().item())
-    print("[eSIKAE] stability_reg_loss:", m0.stability_reg_loss().item())
-
-    # forecaster sanity
-    B, L, C = 4, 96, 8
-    H = 24
-    x = torch.randn(B, L, C)
-    y = torch.randn(B, H, C)
-
-    model = eSIKAEForecaster(
-        n_vars=C,
-        context_len=L,
-        horizon=H,
-        patch_len=16,
-        d_model=32,
-        flow_hidden=64,
-        flow_layers=3,
-        share_coup=False,
-        time_mixer_layers=2,
-        var_mixer_layers=1,
-        n_heads=4,
-        n_experts=4,
-        n_groups=3,          # try 3-8; default auto if None
-        global_rank=8,
-        global_scale=0.05,
-        dt=1.0,
-        recon_weight=0.0,
-        use_channel_emb=True,
-        device="cpu",
-    )
-
-    out = model(x)
-    print("[Forecaster] mu:", out.mu.shape, "log_sigma:", out.log_sigma.shape, "z_roll:", out.z_roll.shape)
-    loss, _ = model.loss(x, y, global_stab_weight=0.0)
-    print("[Forecaster] NLL loss:", loss.item())
+# Backward/compat alias (if any code still imports this name)
+eSIKAEForecaster = eSIKAE
