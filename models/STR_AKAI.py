@@ -4,14 +4,17 @@
 #
 # Includes:
 #   - NICE + stacked_NICE
-#   - RealNVP (R_NVP) + stacked_NVP   [UPDATED: safe exp scale]
-#   - STRKoopmanLayer + STRKoopmanLayerLowRank  [UPDATED: stable rho + stable low-rank blend]
+#   - RealNVP (R_NVP) + stacked_NVP
+#   - STRKoopmanLayer + STRKoopmanLayerLowRank
 #   - STR_AKAI + STR_AKAI_RFF
 #
-# Stability updates (to stop NaNs in rollout):
-#   A) RealNVP: clamp scale before exp() to avoid overflow
-#   B) Seasonal rho: keep near 1.0 (stable long rollouts)
-#   C) Low-rank residual: use convex blend (not additive), and match K_eff for stability loss
+# Updates applied (ONLY the 1/2/3 suggestions):
+#   1) Trend eigenvalues bounded around 1:
+#        λ_T = 1 + trend_scale * tanh(trend_raw)
+#   2) Seasonal damping constrained near 1:
+#        ρ = exp(log_rho), rho penalty (log_rho^2), clamp in forward/inverse
+#   3) Tiny stability check on K_eff:
+#        max(0, ||K_eff||_2 - rho0)^2 via power iteration
 # ============================================================
 
 from __future__ import annotations
@@ -60,6 +63,8 @@ class NICE(nn.Module):
         if not self.even_odd:
             z1, z2 = z[:, : z.shape[1] // 2], z[:, z.shape[1] // 2 :]
         else:
+            # if even_odd, we stored as interleaved, but forward used even/odd split.
+            # We'll reconstruct by splitting the concatenation in the same way used in forward.
             z1, z2 = z[:, : z.shape[1] // 2], z[:, z.shape[1] // 2 :]
 
         if flip:
@@ -100,20 +105,12 @@ class stacked_NICE(nn.Module):
         return z
 
 
-# ------------------------------
-# UPDATED RealNVP: safe exp(scale)
-# ------------------------------
 class R_NVP(nn.Module):
-    def __init__(self, d: int, k: int, hidden: int, base_dist, even_odd: bool = False, s_clamp: float = 2.5):
-        """
-        s_clamp controls max magnitude of scale before exp():
-          exp(±2.5) ~ [0.082, 12.18] which is stable for long rollouts.
-        """
+    def __init__(self, d: int, k: int, hidden: int, base_dist, even_odd: bool = False):
         super().__init__()
         self.d, self.k = d, k
         self.base_dist = base_dist
         self.even_odd = even_odd
-        self.s_clamp = float(s_clamp)
 
         self.sig_net = nn.Sequential(
             nn.Linear(k, hidden),
@@ -126,10 +123,6 @@ class R_NVP(nn.Module):
             nn.Linear(hidden, d - k),
         )
 
-    def _clamp_sig(self, sig: torch.Tensor) -> torch.Tensor:
-        c = self.s_clamp
-        return c * torch.tanh(sig / c)  # smooth clamp, avoids exp overflow
-
     def forward(self, x: torch.Tensor, flip: bool = False):
         if not self.even_odd:
             x1, x2 = x[:, : x.shape[1] // 2], x[:, x.shape[1] // 2 :]
@@ -139,9 +132,8 @@ class R_NVP(nn.Module):
         if flip:
             x2, x1 = x1, x2
 
-        sig = self._clamp_sig(self.sig_net(x1))
+        sig = self.sig_net(x1)
         mu = self.mu_net(x1)
-
         z1, z2 = x1, x2 * torch.exp(sig) + mu
 
         if flip:
@@ -160,11 +152,8 @@ class R_NVP(nn.Module):
         if flip:
             z2, z1 = z1, z2
 
-        sig = self._clamp_sig(self.sig_net(z1))
-        mu = self.mu_net(z1)
-
         x1 = z1
-        x2 = (z2 - mu) * torch.exp(-sig)
+        x2 = (z2 - self.mu_net(z1)) * torch.exp(-self.sig_net(z1))
 
         if flip:
             x2, x1 = x1, x2
@@ -179,20 +168,10 @@ class R_NVP(nn.Module):
 
 
 class stacked_NVP(nn.Module):
-    def __init__(self, d: int, k: int, hidden: int, n: int, base_dist, even_odd: bool = False, s_clamp: float = 2.5):
+    def __init__(self, d: int, k: int, hidden: int, n: int, base_dist, even_odd: bool = False):
         super().__init__()
         self.bijectors = nn.ModuleList(
-            [
-                R_NVP(
-                    d,
-                    k + ((i % 2) * (d % 2)),
-                    hidden=hidden,
-                    base_dist=base_dist,
-                    even_odd=even_odd,
-                    s_clamp=s_clamp,   # UPDATED
-                )
-                for i in range(n)
-            ]
+            [R_NVP(d, k + ((i % 2) * (d % 2)), hidden=hidden, base_dist=base_dist, even_odd=even_odd) for i in range(n)]
         )
         self.flips = [True if i % 2 else False for i in range(n)]
         self.base_dist = base_dist
@@ -233,8 +212,6 @@ class STRKoopmanLayer(nn.Module):
         trend_scale: float = 1e-2,
         device: str = "cpu",
         dtype: torch.dtype = torch.float32,
-        rho_min: float = 0.98,   # UPDATED: stable rollout
-        rho_max: float = 1.02,   # UPDATED: stable rollout
     ):
         super().__init__()
         assert dS % 2 == 0, "dS must be even (pairs form 2x2 rotations)."
@@ -242,24 +219,22 @@ class STRKoopmanLayer(nn.Module):
         self.m = self.dS // 2
         self.trend_scale = float(trend_scale)
         self.device = device
-        self.rho_min = float(rho_min)
-        self.rho_max = float(rho_max)
 
         # Seasonal params (θ, ρ)
         self.theta = nn.Parameter(torch.zeros(self.m, device=device, dtype=dtype))
 
+        # (2) rho = exp(log_rho)
         init_log_rho = math.log(max(float(init_rho), 1e-6))
         self.log_rho = nn.Parameter(torch.full((self.m,), init_log_rho, device=device, dtype=dtype))
 
-        # Trend eigenvalues bounded
+        # (1) trend eigenvalues bounded: λ_T = 1 + trend_scale * tanh(trend_raw)
         self.trend_raw = nn.Parameter(torch.zeros(self.dT, device=device, dtype=dtype))
 
-        # Resid eigenvalues in (-1,1)
+        # Resid eigenvalues λ_R = tanh(resid_logit) in (-1,1)
         self.resid_logit = nn.Parameter(torch.zeros(self.dR, device=device, dtype=dtype))
 
     def _rho(self) -> torch.Tensor:
-        # UPDATED: keep rho close to 1.0; prevents rho^t blow-up in long horizon
-        return torch.exp(self.log_rho).clamp(self.rho_min, self.rho_max)
+        return torch.exp(self.log_rho).clamp(1e-6, 1e6)
 
     def _lamT(self) -> torch.Tensor:
         if self.dT == 0:
@@ -423,27 +398,25 @@ class STRKoopmanLayerLowRank(nn.Module):
     def _alpha(self) -> torch.Tensor:
         return torch.sigmoid(self.alpha_logit)
 
-    # UPDATED: stable convex blend + use base as input to low-rank branch
     def forward_mul(self, z: torch.Tensor) -> torch.Tensor:
         base = self.core.forward_mul(z)
         if self.r == 0:
             return base
         alpha = self._alpha()
-        lr = (base @ self.V) @ self.U.T
-        return (1.0 - alpha) * base + alpha * lr
+        vtz = z @ self.V
+        residual = vtz @ self.U.T
+        return base + alpha * residual
 
     def inverse_mul(self, y: torch.Tensor) -> torch.Tensor:
         return self.core.inverse_mul(y)
 
-    # UPDATED: K() matches forward_mul blend
     def K(self) -> torch.Tensor:
         K_str = self.core.K()
         if self.r == 0:
             return K_str
-        alpha = self._alpha()
-        return (1.0 - alpha) * K_str + alpha * (self.U @ self.V.T)
+        return K_str + self._alpha() * (self.U @ self.V.T)
 
-    # stability via power iteration (same as your version)
+    # (3) stability via power iteration
     def stability_reg_loss(self, rho0: float = 1.0, n_power_iters: int = 3) -> torch.Tensor:
         K = self.K()
         d = K.shape[0]
@@ -499,7 +472,6 @@ class STR_AKAI(nn.Module):
         trend_scale: float = 1e-2,
         low_rank_r: int = 16,
         dtype: torch.dtype = torch.float32,
-        rnvp_s_clamp: float = 2.5,   # UPDATED: allow tuning
     ):
         super().__init__()
 
@@ -537,7 +509,6 @@ class STR_AKAI(nn.Module):
                 n=n_layers_encoder,
                 base_dist=base_dist,
                 even_odd=even_odd,
-                s_clamp=rnvp_s_clamp,   # UPDATED
             ).to(device)
         elif flow_u == "NICE":
             self.invertible_encoder = stacked_NICE(
@@ -717,7 +688,6 @@ class STR_AKAI_RFF(nn.Module):
         trend_scale: float = 1e-2,
         low_rank_r: int = 16,
         dtype: torch.dtype = torch.float32,
-        rnvp_s_clamp: float = 2.5,   # UPDATED: for flow="RNVP"
     ):
         super().__init__()
         self.input_dim = int(input_dim)
@@ -761,7 +731,6 @@ class STR_AKAI_RFF(nn.Module):
                 n=n_layers_encoder,
                 base_dist=base_dist,
                 even_odd=even_odd,
-                s_clamp=rnvp_s_clamp,   # UPDATED
             ).to(device)
         elif flow_u == "NICE":
             self.invertible_encoder = stacked_NICE(
