@@ -9,6 +9,12 @@
 #   - Vectorize expert application with einsum (no expert loop)
 #   - Vectorize group updates with einsum (no group loop inside horizon loop)
 #   - Compute beta once per rollout
+#
+# AMP/NaN FIX (best-practice, minimal, does NOT change the model logic):
+#   - RealNVP: clamp sig + exp() in fp32 (prevents fp16 overflow)
+#   - matrix_exp: always compute in fp32 (prevents fp16 NaNs)
+#   - RevIN stats: mean/std in fp32
+#   - NLL: compute in fp32 + clamp final log_sigma
 # ----------------------------------------------------------------------
 
 from __future__ import annotations
@@ -21,6 +27,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions.multivariate_normal import MultivariateNormal
+
+
+# -----------------------------
+# Numeric safety constants
+# -----------------------------
+_SIG_CLAMP = 7.0              # for RNVP exp(sig) in AMP
+_LOGSIGMA_CLAMP = (-15.0, 10.0)  # final log_sigma clamp for NLL stability
 
 
 # ======================================================================
@@ -135,8 +148,11 @@ class R_NVP(nn.Module):
             x2, x1 = x1, x2
 
         sig = self.sig_net(x1)
+        sig = sig.clamp(-_SIG_CLAMP, _SIG_CLAMP)
+        scale = torch.exp(sig.float()).to(sig.dtype)  # exp in fp32 -> back
+
         mu = self.mu_net(x1)
-        z1, z2 = x1, x2 * torch.exp(sig) + mu
+        z1, z2 = x1, x2 * scale + mu
 
         if flip:
             z2, z1 = z1, z2
@@ -152,7 +168,12 @@ class R_NVP(nn.Module):
             z2, z1 = z1, z2
 
         x1 = z1
-        x2 = (z2 - self.mu_net(z1)) * torch.exp(-self.sig_net(z1))
+        sig = self.sig_net(z1)
+        sig = sig.clamp(-_SIG_CLAMP, _SIG_CLAMP)
+        inv_scale = torch.exp((-sig).float()).to(sig.dtype)  # exp in fp32 -> back
+
+        mu = self.mu_net(z1)
+        x2 = (z2 - mu) * inv_scale
 
         if flip:
             x2, x1 = x1, x2
@@ -413,21 +434,34 @@ class RevIN(nn.Module):
 
     def forward(self, x: torch.Tensor, mode: str = "norm") -> torch.Tensor:
         if mode == "norm":
-            mean = x.mean(dim=1, keepdim=True)
-            std = x.std(dim=1, keepdim=True).clamp_min(self.eps)
+            # stats in fp32 for AMP safety
+            x32 = x.float()
+            mean = x32.mean(dim=1, keepdim=True)
+            std = x32.std(dim=1, keepdim=True).clamp_min(self.eps)
             self._last_mean = mean.detach()
             self._last_std = std.detach()
-            x_hat = (x - mean) / std
+
+            x_hat = (x32 - mean) / std
+            x_hat = x_hat.to(x.dtype)
             if self.affine:
                 x_hat = x_hat * self.gamma + self.beta
             return x_hat
+
         elif mode == "denorm":
             if self._last_mean is None or self._last_std is None:
                 raise RuntimeError("RevIN denorm called before norm.")
+
             x_hat = x
             if self.affine:
+                # keep this stable even under AMP
                 x_hat = (x_hat - self.beta) / (self.gamma + self.eps)
-            return x_hat * self._last_std + self._last_mean
+
+            # stored stats are fp32
+            mean = self._last_mean
+            std = self._last_std
+            y = x_hat.float() * std + mean
+            return y.to(x.dtype)
+
         else:
             raise ValueError("mode must be 'norm' or 'denorm'")
 
@@ -464,14 +498,22 @@ def unpatchify_nonoverlap(patches: torch.Tensor, pad_len: int) -> torch.Tensor:
 
 
 def gaussian_nll(y: torch.Tensor, mu: torch.Tensor, log_sigma: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    sigma = torch.exp(log_sigma).clamp_min(eps)
-    return (0.5 * math.log(2 * math.pi) + log_sigma + 0.5 * ((y - mu) / sigma) ** 2).mean()
+    # NLL in fp32 to avoid AMP overflow/underflow
+    y32 = y.float()
+    mu32 = mu.float()
+    ls32 = log_sigma.float().clamp(_LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1])
+    sigma = torch.exp(ls32).clamp_min(eps)
+    return (0.5 * math.log(2 * math.pi) + ls32 + 0.5 * ((y32 - mu32) / sigma) ** 2).mean()
 
 
 def gaussian_kl(mu_t, log_sigma_t, mu_s, log_sigma_s) -> torch.Tensor:
-    sigma_t2 = torch.exp(2 * log_sigma_t)
-    sigma_s2 = torch.exp(2 * log_sigma_s)
-    kl = (log_sigma_s - log_sigma_t) + (sigma_t2 + (mu_t - mu_s) ** 2) / (2 * sigma_s2) - 0.5
+    mt = mu_t.float()
+    ms = mu_s.float()
+    lt = log_sigma_t.float().clamp(_LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1])
+    ls = log_sigma_s.float().clamp(_LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1])
+    sigma_t2 = torch.exp(2 * lt)
+    sigma_s2 = torch.exp(2 * ls)
+    kl = (ls - lt) + (sigma_t2 + (mt - ms) ** 2) / (2 * sigma_s2) - 0.5
     return kl.mean()
 
 
@@ -526,7 +568,7 @@ class AttentionPool(nn.Module):
 
 
 # ======================================================================
-# Stable CT Koopman experts + MoE gate (SPEED UPDATED)
+# Stable CT Koopman experts + MoE gate (SPEED UPDATED + AMP SAFE)
 # ======================================================================
 
 class StableCTKoopmanExpert(nn.Module):
@@ -546,9 +588,16 @@ class StableCTKoopmanExpert(nn.Module):
         damp = F.softplus(self.diag_raw)
         return S - torch.diag(damp)
 
-    def K(self, dt: float = 1.0) -> torch.Tensor:
-        # IMPORTANT: call this ONCE per rollout if possible
-        return torch.matrix_exp(self.A() * dt)
+    def K(self, dt: float = 1.0, out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        # matrix_exp is fragile in fp16 -> ALWAYS compute in fp32
+        if out_dtype is None:
+            out_dtype = self.M.dtype
+
+        with torch.cuda.amp.autocast(enabled=False):
+            A32 = self.A().float()
+            K32 = torch.matrix_exp(A32 * float(dt))
+
+        return K32.to(out_dtype)
 
 
 class MoEStableKoopman(nn.Module):
@@ -575,9 +624,9 @@ class MoEStableKoopman(nn.Module):
     def gate_weights(self, z0: torch.Tensor) -> torch.Tensor:
         return torch.softmax(self.gate(z0), dim=-1)  # (B,M)
 
-    def precompute_Ks(self, dt: float = 1.0) -> torch.Tensor:
+    def precompute_Ks(self, dt: float = 1.0, out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         # (M,d,d)
-        Ks = torch.stack([expi.K(dt=dt) for expi in self.experts], dim=0)
+        Ks = torch.stack([expi.K(dt=dt, out_dtype=out_dtype) for expi in self.experts], dim=0)
         return Ks
 
     def one_step_from_KsT(self, z: torch.Tensor, w: torch.Tensor, KsT: torch.Tensor) -> torch.Tensor:
@@ -586,13 +635,12 @@ class MoEStableKoopman(nn.Module):
         w:   (B,M)
         KsT: (M,d,d) = K^T per expert
         """
-        # Z: (B,M,d)
-        Z = torch.einsum("bd,mdk->bmk", z, KsT)
+        Z = torch.einsum("bd,mdk->bmk", z, KsT)  # (B,M,d)
         return (w.unsqueeze(-1) * Z).sum(dim=1)
 
     def rollout(self, z0: torch.Tensor, steps: int, dt: float = 1.0) -> torch.Tensor:
-        w = self.gate_weights(z0)                       # (B,M)
-        KsT = self.precompute_Ks(dt=dt).transpose(-1, -2)  # (M,d,d)
+        w = self.gate_weights(z0)  # (B,M)
+        KsT = self.precompute_Ks(dt=dt, out_dtype=z0.dtype).transpose(-1, -2)  # (M,d,d)
         z = z0
         zs = []
         for _ in range(steps):
@@ -681,7 +729,7 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
         w = torch.stack([self.blocks[g].gate_weights(z0g[:, g, :]) for g in range(self.G)], dim=1)
 
         # precompute KsT for all groups: (G,M,d,d)
-        Ks = torch.stack([self.blocks[g].precompute_Ks(dt=dt) for g in range(self.G)], dim=0)
+        Ks = torch.stack([self.blocks[g].precompute_Ks(dt=dt, out_dtype=z0.dtype) for g in range(self.G)], dim=0)
         KsT = Ks.transpose(-1, -2)
 
         b = self.beta()  # constant over rollout
@@ -691,8 +739,7 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
         for _ in range(steps):
             zg = z.view(B, self.G, self.d)  # (B,G,d)
 
-            # apply all group experts in one go:
-            # Z: (B,G,M,d)
+            # apply all group experts in one go: Z (B,G,M,d)
             Z = torch.einsum("bgd,gmdk->bgmk", zg, KsT)
 
             # mix experts: (B,G,d)
@@ -959,8 +1006,13 @@ class eSIKAE(nn.Module):
 
         if self.revin._last_std is None:
             raise RuntimeError("RevIN internal stats missing.")
-        std = self.revin._last_std
-        log_sigma = log_sigma_norm + torch.log(std.squeeze(1).clamp_min(1e-6)).unsqueeze(1)
+        std = self.revin._last_std  # fp32
+
+        # compute final log_sigma in fp32 and clamp
+        log_sigma = (log_sigma_norm.float()
+                     + torch.log(std.squeeze(1).clamp_min(1e-6)).unsqueeze(1)).clamp(
+            _LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1]
+        ).to(mu.dtype)
 
         x_recon = None
         if self.recon_weight > 0.0:
