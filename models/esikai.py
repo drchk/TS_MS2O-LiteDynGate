@@ -10,11 +10,15 @@
 #   - Vectorize group updates with einsum (no group loop inside horizon loop)
 #   - Compute beta once per rollout
 #
-# AMP/NaN FIX (best-practice, minimal, does NOT change the model logic):
+# AMP/NaN FIX (best-practice, minimal, does NOT change the model structure):
 #   - RealNVP: clamp sig + exp() in fp32 (prevents fp16 overflow)
 #   - matrix_exp: always compute in fp32 (prevents fp16 NaNs)
 #   - RevIN stats: mean/std in fp32
 #   - NLL: compute in fp32 + clamp final log_sigma
+#
+# LOSS SCALE FIX (the important one):
+#   - Compute Gaussian NLL in RevIN-normalized space (stable scale)
+#   - Still return mu/log_sigma in original scale for evaluation
 # ----------------------------------------------------------------------
 
 from __future__ import annotations
@@ -32,8 +36,9 @@ from torch.distributions.multivariate_normal import MultivariateNormal
 # -----------------------------
 # Numeric safety constants
 # -----------------------------
-_SIG_CLAMP = 7.0              # for RNVP exp(sig) in AMP
-_LOGSIGMA_CLAMP = (-15.0, 10.0)  # final log_sigma clamp for NLL stability
+_SIG_CLAMP = 7.0                 # for RNVP exp(sig) safety (AMP)
+_LOGSIGMA_CLAMP = (-15.0, 10.0)  # generic clamp for log_sigma in NLL
+_MIN_REVIN_STD = 1e-3            # avoid tiny std -> exploding normalized targets
 
 
 # ======================================================================
@@ -70,7 +75,10 @@ class NICE(nn.Module):
         return z_hat, 1  # constant
 
     def inverse(self, z, flip=False):
-        z1, z2 = z[:, : z.shape[1] // 2], z[:, z.shape[1] // 2 :]
+        if not self.even_odd:
+            z1, z2 = z[:, : z.shape[1] // 2], z[:, z.shape[1] // 2 :]
+        else:
+            z1, z2 = z[:, ::2], z[:, 1::2]
 
         if flip:
             z2, z1 = z1, z2
@@ -162,7 +170,10 @@ class R_NVP(nn.Module):
         return z_hat, log_jacob
 
     def inverse(self, Z, flip=False):
-        z1, z2 = Z[:, : Z.shape[1] // 2], Z[:, Z.shape[1] // 2 :]
+        if not self.even_odd:
+            z1, z2 = Z[:, : Z.shape[1] // 2], Z[:, Z.shape[1] // 2 :]
+        else:
+            z1, z2 = Z[:, ::2], Z[:, 1::2]
 
         if flip:
             z2, z1 = z1, z2
@@ -453,10 +464,8 @@ class RevIN(nn.Module):
 
             x_hat = x
             if self.affine:
-                # keep this stable even under AMP
                 x_hat = (x_hat - self.beta) / (self.gamma + self.eps)
 
-            # stored stats are fp32
             mean = self._last_mean
             std = self._last_std
             y = x_hat.float() * std + mean
@@ -603,10 +612,6 @@ class StableCTKoopmanExpert(nn.Module):
 class MoEStableKoopman(nn.Module):
     """
     z_{t+1} = sum_i w_i(z0) * (z_t @ K_i^T)
-
-    SPEED UPDATED:
-      - precompute Ks once per rollout
-      - vectorize expert application with einsum
     """
     def __init__(self, d: int, n_experts: int = 4, gate_hidden: int = 128, dropout: float = 0.0):
         super().__init__()
@@ -625,16 +630,10 @@ class MoEStableKoopman(nn.Module):
         return torch.softmax(self.gate(z0), dim=-1)  # (B,M)
 
     def precompute_Ks(self, dt: float = 1.0, out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
-        # (M,d,d)
-        Ks = torch.stack([expi.K(dt=dt, out_dtype=out_dtype) for expi in self.experts], dim=0)
+        Ks = torch.stack([expi.K(dt=dt, out_dtype=out_dtype) for expi in self.experts], dim=0)  # (M,d,d)
         return Ks
 
     def one_step_from_KsT(self, z: torch.Tensor, w: torch.Tensor, KsT: torch.Tensor) -> torch.Tensor:
-        """
-        z:   (B,d)
-        w:   (B,M)
-        KsT: (M,d,d) = K^T per expert
-        """
         Z = torch.einsum("bd,mdk->bmk", z, KsT)  # (B,M,d)
         return (w.unsqueeze(-1) * Z).sum(dim=1)
 
@@ -651,7 +650,6 @@ class MoEStableKoopman(nn.Module):
 
 # ======================================================================
 # OPTION A: BlockDiag (per group) MoE Koopman + Low-rank GLOBAL coupling
-# (SPEED UPDATED: vectorized groups+experts, cached Ks)
 # ======================================================================
 
 def default_groups(n_vars: int, n_groups: int) -> List[List[int]]:
@@ -676,11 +674,6 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
     Step:
       z_block_next = blockdiag(K_g)(z)
       z_next = z_block_next + beta * ( z_block_next @ (UV^T)^T )
-
-    SPEED UPDATED:
-      - precompute Ks for ALL groups x experts once per rollout
-      - vectorize group+expert update with einsum each step
-      - compute beta once
     """
     def __init__(
         self,
@@ -717,9 +710,6 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
         return (z @ self.Vg) @ self.Ug.T
 
     def rollout(self, z0: torch.Tensor, steps: int, dt: float = 1.0) -> torch.Tensor:
-        """
-        z0: (B, G*D) -> (B, H, G*D)
-        """
         B, Dtot = z0.shape
         assert Dtot == self.Dtot, f"Expected z0 dim {self.Dtot}, got {Dtot}"
 
@@ -732,22 +722,17 @@ class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
         Ks = torch.stack([self.blocks[g].precompute_Ks(dt=dt, out_dtype=z0.dtype) for g in range(self.G)], dim=0)
         KsT = Ks.transpose(-1, -2)
 
-        b = self.beta()  # constant over rollout
+        b = self.beta()
 
         z = z0
         zs = []
         for _ in range(steps):
             zg = z.view(B, self.G, self.d)  # (B,G,d)
 
-            # apply all group experts in one go: Z (B,G,M,d)
-            Z = torch.einsum("bgd,gmdk->bgmk", zg, KsT)
-
-            # mix experts: (B,G,d)
-            z_block_g = (w.unsqueeze(-1) * Z).sum(dim=2)
-
+            Z = torch.einsum("bgd,gmdk->bgmk", zg, KsT)          # (B,G,M,d)
+            z_block_g = (w.unsqueeze(-1) * Z).sum(dim=2)         # (B,G,d)
             z_block = z_block_g.reshape(B, self.Dtot)
 
-            # global low-rank residual coupling
             z = z_block + b * self._global_coupling(z_block)
             zs.append(z)
 
@@ -784,6 +769,10 @@ class ForecastOutput:
     z0: torch.Tensor
     z_roll: torch.Tensor
     x_recon: Optional[torch.Tensor] = None
+
+    # added for stable training NLL
+    mu_norm: Optional[torch.Tensor] = None
+    log_sigma_norm: Optional[torch.Tensor] = None
 
 
 # ======================================================================
@@ -999,27 +988,36 @@ class eSIKAE(nn.Module):
             z_roll_var = z_roll_var + emb
 
         out = self.head(z_roll_var)              # (B,H,C,2)
-        mu_norm = out[..., 0]                    # (B,H,C)
-        log_sigma_norm = out[..., 1].clamp(-10.0, 5.0)
+        mu_norm = out[..., 0]                    # (B,H,C)  <-- normalized+affine space
+        log_sigma_norm = out[..., 1].clamp(-10.0, 5.0)  # (B,H,C)
 
+        # output in original scale (for evaluation)
         mu = self.revin(mu_norm, mode="denorm")
 
         if self.revin._last_std is None:
             raise RuntimeError("RevIN internal stats missing.")
-        std = self.revin._last_std  # fp32
+        std = self.revin._last_std  # fp32 (B,1,C)
 
-        # compute final log_sigma in fp32 and clamp
-        log_sigma = (log_sigma_norm.float()
-                     + torch.log(std.squeeze(1).clamp_min(1e-6)).unsqueeze(1)).clamp(
-            _LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1]
-        ).to(mu.dtype)
+        # final log_sigma in original scale
+        log_sigma = (
+            log_sigma_norm.float()
+            + torch.log(std.squeeze(1).clamp_min(1e-6)).unsqueeze(1)
+        ).clamp(_LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1]).to(mu.dtype)
 
         x_recon = None
         if self.recon_weight > 0.0:
             x_rec_norm = self._decode_tokens_to_context(tokens, pad_len=pad_len)
             x_recon = self.revin(x_rec_norm, mode="denorm")
 
-        return ForecastOutput(mu=mu, log_sigma=log_sigma, z0=z0_full, z_roll=z_roll_full, x_recon=x_recon)
+        return ForecastOutput(
+            mu=mu,
+            log_sigma=log_sigma,
+            z0=z0_full,
+            z_roll=z_roll_full,
+            x_recon=x_recon,
+            mu_norm=mu_norm,
+            log_sigma_norm=log_sigma_norm,
+        )
 
     def loss(
         self,
@@ -1030,15 +1028,40 @@ class eSIKAE(nn.Module):
         distill_weight: float = 0.0,
         global_stab_weight: float = 0.0,
     ) -> Tuple[torch.Tensor, ForecastOutput]:
+
         fo = self.forward(x_context)
-        nll = gaussian_nll(y_future, fo.mu, fo.log_sigma)
+
+        # ------------------------------------------------------------------
+        # IMPORTANT FIX:
+        # Compute NLL in RevIN-normalized space (stable scale)
+        # ------------------------------------------------------------------
+        if fo.mu_norm is None or fo.log_sigma_norm is None:
+            raise RuntimeError("mu_norm/log_sigma_norm missing from forward().")
+
+        mean = self.revin._last_mean
+        std = self.revin._last_std
+        if mean is None or std is None:
+            raise RuntimeError("RevIN stats missing inside loss().")
+
+        std = std.clamp_min(_MIN_REVIN_STD)
+
+        # y_norm = RevIN(y_future) using the SAME mean/std from context
+        y_norm = (y_future.float() - mean) / std
+        y_norm = y_norm.to(fo.mu_norm.dtype)
+        if self.revin.affine:
+            y_norm = y_norm * self.revin.gamma + self.revin.beta
+
+        # NLL in normalized space (eps a bit larger to avoid tiny-sigma blowups)
+        nll = gaussian_nll(y_norm, fo.mu_norm, fo.log_sigma_norm, eps=_MIN_REVIN_STD)
         total = nll
 
         if self.recon_weight > 0.0 and fo.x_recon is not None:
             total = total + self.recon_weight * F.l1_loss(fo.x_recon, x_context)
 
         if distill_weight > 0.0 and teacher_mu is not None and teacher_log_sigma is not None:
-            total = total + distill_weight * gaussian_kl(teacher_mu, teacher_log_sigma, fo.mu, fo.log_sigma)
+            total = total + distill_weight * gaussian_kl(
+                teacher_mu, teacher_log_sigma, fo.mu, fo.log_sigma
+            )
 
         if global_stab_weight > 0.0:
             total = total + global_stab_weight * self.dynamics.global_stability_reg_loss()
