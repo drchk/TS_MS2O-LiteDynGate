@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# import your existing core
 from .esikai import eSIKAE
 
 
@@ -23,7 +22,7 @@ class ForecastOut:
 
 
 # ----------------------------
-# Utilities: correlation + HSIC
+# Utilities: correlation + HSIC (FAST MODS)
 # ----------------------------
 def _corrcoef(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """
@@ -34,32 +33,48 @@ def _corrcoef(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
         return x.new_zeros(C, C)
 
     x = x - x.mean(dim=0, keepdim=True)
-    cov = (x.T @ x) / (N - 1 + eps)                       # [C,C]
+    cov = (x.T @ x) / (N - 1 + eps)  # [C,C]
     var = cov.diag().clamp_min(eps)
     std = var.sqrt()
     corr = cov / (std[:, None] * std[None, :] + eps)
     return corr
 
 
-def corr_matrix_loss(pred: torch.Tensor, true: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+def _pick_horizons(H: int, max_h: int, device) -> torch.Tensor:
+    """
+    Evenly spaced horizon indices (unique).
+    """
+    if (max_h is None) or (max_h <= 0) or (max_h >= H):
+        return torch.arange(H, device=device)
+    return torch.linspace(0, H - 1, steps=max_h, device=device).long().unique()
+
+
+def corr_matrix_loss(
+    pred: torch.Tensor,
+    true: torch.Tensor,
+    eps: float = 1e-6,
+    max_h: int = 8,
+) -> torch.Tensor:
     """
     pred, true: [B,H,C]
-    multi-horizon correlation loss:
-      average_h ||Corr(pred_h) - Corr(true_h)||_F^2
-    Corr computed across batch dimension at each horizon h.
+    FAST: compute Corr loss on <= max_h horizons (instead of all H).
     """
     B, H, C = pred.shape
+    if H <= 1:
+        return pred.new_zeros(())
+
+    hs = _pick_horizons(H, max_h=max_h, device=pred.device)
+
     loss = pred.new_zeros(())
-    for h in range(H):
+    for h in hs.tolist():
         Cp = _corrcoef(pred[:, h, :], eps=eps)
         Ct = _corrcoef(true[:, h, :], eps=eps).detach()
         loss = loss + (Cp - Ct).pow(2).mean()
-    return loss / max(1, H)
+    return loss / max(1, int(hs.numel()))
 
 
 def _rbf_gram(x: torch.Tensor, sigma2: torch.Tensor) -> torch.Tensor:
     # x: [N,1] or [N,D]
-    # sigma2: scalar tensor
     d2 = torch.cdist(x, x).pow(2)  # [N,N]
     return torch.exp(-d2 / (2.0 * sigma2.clamp_min(1e-8)))
 
@@ -85,13 +100,26 @@ def hsic_rbf(x: torch.Tensor, y: torch.Tensor, eps: float = 1e-6) -> torch.Tenso
     K = _rbf_gram(x, sx)
     L = _rbf_gram(y, sy)
 
-    H = torch.eye(N, device=x.device, dtype=x.dtype) - (1.0 / N) * torch.ones(
+    Hm = torch.eye(N, device=x.device, dtype=x.dtype) - (1.0 / N) * torch.ones(
         N, N, device=x.device, dtype=x.dtype
     )
-    Kc = H @ K @ H
-    Lc = H @ L @ H
+    Kc = Hm @ K @ Hm
+    Lc = Hm @ L @ Hm
 
     return (Kc * Lc).sum() / ((N - 1) ** 2 + eps)
+
+
+def _maybe_subsample_batch(x: torch.Tensor, cap: int) -> torch.Tensor:
+    """
+    x: [B,...] -> subsample B to cap if needed (to reduce O(B^2) HSIC).
+    """
+    if (cap is None) or (cap <= 0):
+        return x
+    B = x.shape[0]
+    if B <= cap:
+        return x
+    idx = torch.randperm(B, device=x.device)[:cap]
+    return x[idx]
 
 
 def hsic_pairwise_match_loss(
@@ -99,29 +127,38 @@ def hsic_pairwise_match_loss(
     true: torch.Tensor,
     n_pairs: int = 32,
     eps: float = 1e-6,
+    max_h: int = 4,
+    batch_cap: int = 64,
 ) -> torch.Tensor:
     """
     pred,true: [B,H,C]
-    For each horizon, sample random channel pairs and match HSIC(channel_i, channel_j).
-    Loss = average_h average_pairs (HSIC_pred - HSIC_true)^2
+    FAST:
+      - compute on <= max_h horizons
+      - cap batch to <= batch_cap before HSIC (reduces O(B^2))
     """
     B, H, C = pred.shape
-    if C < 2:
+    if C < 2 or H < 1 or B < 3:
         return pred.new_zeros(())
 
-    loss = pred.new_zeros(())
+    # subsample batch (most important speed-up)
+    pred_s = _maybe_subsample_batch(pred, batch_cap)
+    true_s = _maybe_subsample_batch(true, batch_cap)
+
+    hs = _pick_horizons(H, max_h=max_h, device=pred.device)
+
     pairs = torch.randint(0, C, (n_pairs, 2), device=pred.device)
-    for h in range(H):
+    loss = pred.new_zeros(())
+    for h in hs.tolist():
         lh = pred.new_zeros(())
         for k in range(n_pairs):
             i, j = int(pairs[k, 0].item()), int(pairs[k, 1].item())
             if i == j:
                 continue
-            hp = hsic_rbf(pred[:, h, i:i+1], pred[:, h, j:j+1], eps=eps)
-            ht = hsic_rbf(true[:, h, i:i+1], true[:, h, j:j+1], eps=eps).detach()
+            hp = hsic_rbf(pred_s[:, h, i:i+1], pred_s[:, h, j:j+1], eps=eps)
+            ht = hsic_rbf(true_s[:, h, i:i+1], true_s[:, h, j:j+1], eps=eps).detach()
             lh = lh + (hp - ht).pow(2)
         loss = loss + lh / max(1, n_pairs)
-    return loss / max(1, H)
+    return loss / max(1, int(hs.numel()))
 
 
 # ----------------------------
@@ -204,15 +241,16 @@ class CondR_NVP(nn.Module):
 class StackedCondNVP(nn.Module):
     """
     FIX for odd channel counts:
-    Using flip swaps x1/x2, but when d is odd, x1 and x2 have different sizes.
-    That breaks the Linear(k+cond_dim,...) assumption and causes the (84 vs 83) error.
-
-    Solution: alternate k per layer (floor/ceil) and keep flip=False always.
+    - flip swaps x1/x2, but when d is odd, x1 and x2 have different sizes.
+    - that breaks the Linear(k+cond_dim,...) and gives matmul (84 vs 83).
+    Solution:
+      - alternate k per layer (floor/ceil)
+      - keep flip=False always
     """
     def __init__(self, d: int, hidden: int, n_layers: int, cond_dim: int, s_clamp: float = 2.0):
         super().__init__()
         k0 = d // 2
-        k1 = d - k0  # ceil(d/2) when d is odd
+        k1 = d - k0
         self.layers = nn.ModuleList([
             CondR_NVP(d=d, k=(k0 if (i % 2 == 0) else k1), hidden=hidden, cond_dim=cond_dim, s_clamp=s_clamp)
             for i in range(n_layers)
@@ -248,10 +286,9 @@ class ContextSummaryNet(nn.Module):
         )
 
     def forward(self, x_context: torch.Tensor) -> torch.Tensor:
-        # x_context: [B,L,C]
-        mu = x_context.mean(dim=1)                          # [B,C]
+        mu = x_context.mean(dim=1)  # [B,C]
         sd = x_context.std(dim=1, correction=0).clamp_min(1e-6)
-        return self.proj(torch.cat([mu, sd], dim=-1))       # [B,cond_dim]
+        return self.proj(torch.cat([mu, sd], dim=-1))  # [B,cond_dim]
 
 
 class HorizonEmbed(nn.Module):
@@ -264,7 +301,6 @@ class HorizonEmbed(nn.Module):
         )
 
     def forward(self, H: int, device, dtype) -> torch.Tensor:
-        # returns [H, time_dim]
         t = torch.linspace(0.0, 1.0, H, device=device, dtype=dtype).unsqueeze(-1)  # [H,1]
         feats = torch.cat([torch.sin(2 * math.pi * t), torch.cos(2 * math.pi * t)], dim=-1)
         return self.mlp(feats)
@@ -276,9 +312,13 @@ class HorizonEmbed(nn.Module):
 class eSIKAE_CorrFlowTSF(nn.Module):
     """
     Forecasting wrapper:
-      - base mean forecast mu via your per-channel eSIKAE rollout (independent across channels)
+      - base mean forecast mu via per-channel eSIKAE rollout
       - conditional channel RealNVP models residual dependence e = y - mu
       - adds corr + HSIC matching losses on residual dependence
+
+    SPEED MODS:
+      - corr loss computed on <= corr_max_h horizons
+      - hsic computed on <= hsic_max_h horizons and <= hsic_batch_cap samples
     """
 
     def __init__(
@@ -299,6 +339,10 @@ class eSIKAE_CorrFlowTSF(nn.Module):
         dep_layers: int = 4,
         dep_s_clamp: float = 2.0,
         hsic_pairs: int = 32,
+        # FAST knobs (defaults are conservative and fast)
+        corr_max_h: int = 8,
+        hsic_max_h: int = 4,
+        hsic_batch_cap: int = 64,
     ):
         super().__init__()
         self.context_len = int(context_len)
@@ -306,9 +350,13 @@ class eSIKAE_CorrFlowTSF(nn.Module):
         self.channels = int(channels)
         self.device = device
 
-        # make your training code treat this like "has internal RevIN"
-        # (your loop checks hasattr(model, "revin"))
+        # tell your training loop: "internal revin" so it disables manual RevIN
         self.revin = True
+
+        self.corr_max_h = int(corr_max_h)
+        self.hsic_max_h = int(hsic_max_h)
+        self.hsic_batch_cap = int(hsic_batch_cap)
+        self.hsic_pairs = int(hsic_pairs)
 
         # core eSIKAE works on vectors of length L (per-channel window)
         self.core = eSIKAE(
@@ -333,7 +381,6 @@ class eSIKAE_CorrFlowTSF(nn.Module):
             cond_dim=dep_cond_dim + dep_time_dim,
             s_clamp=dep_s_clamp,
         )
-        self.hsic_pairs = int(hsic_pairs)
 
     def _core_mu_forecast(self, x_context: torch.Tensor) -> torch.Tensor:
         """
@@ -345,7 +392,6 @@ class eSIKAE_CorrFlowTSF(nn.Module):
 
         steps = math.ceil(self.pred_len / L)
 
-        # per-channel independent rollout using your existing pattern
         x_flat = x_context.permute(0, 2, 1).reshape(B * C, L)   # [B*C, L]
         z = self.core.encode(x_flat)                            # [B*C, L]
 
@@ -369,25 +415,24 @@ class eSIKAE_CorrFlowTSF(nn.Module):
         returns cond2d: [B*H, cond_dim+time_dim]
         """
         B, L, C = x_context.shape
-        cond = self.ctx_net(x_context)                               # [B,cond_dim]
+        cond = self.ctx_net(x_context)  # [B,cond_dim]
         he = self.h_emb(self.pred_len, device=x_context.device, dtype=x_context.dtype)  # [H,time_dim]
-        he = he.unsqueeze(0).expand(B, -1, -1)                       # [B,H,time_dim]
-        condBH = cond.unsqueeze(1).expand(B, self.pred_len, -1)      # [B,H,cond_dim]
-        cond_full = torch.cat([condBH, he], dim=-1)                  # [B,H,cond_dim+time_dim]
+        he = he.unsqueeze(0).expand(B, -1, -1)  # [B,H,time_dim]
+        condBH = cond.unsqueeze(1).expand(B, self.pred_len, -1)  # [B,H,cond_dim]
+        cond_full = torch.cat([condBH, he], dim=-1)  # [B,H,cond_dim+time_dim]
         return cond_full.reshape(B * self.pred_len, -1)
 
     def depflow_residual_nll(self, x_context: torch.Tensor, mu: torch.Tensor, y_future: torch.Tensor) -> torch.Tensor:
         """
         NLL of residuals under conditional channel-flow.
-        Residuals are treated as data: e = y - mu
         """
-        e = (y_future - mu)                                           # [B,H,C]
+        e = (y_future - mu)  # [B,H,C]
         B, H, C = e.shape
         e2d = e.reshape(B * H, C)
         cond2d = self._cond_for_all_horizons(x_context)
 
-        u, logdet = self.dep_flow.inverse(e2d, cond=cond2d)           # u ~ N(0,I)
-        nll = 0.5 * (u.pow(2).sum(dim=-1)) - logdet                   # ignore const
+        u, logdet = self.dep_flow.inverse(e2d, cond=cond2d)  # u ~ N(0,I)
+        nll = 0.5 * (u.pow(2).sum(dim=-1)) - logdet          # ignore const
         return nll.mean()
 
     @torch.no_grad()
@@ -396,13 +441,13 @@ class eSIKAE_CorrFlowTSF(nn.Module):
         returns residual samples: [n_samples,B,H,C]
         """
         B, L, C = x_context.shape
-        cond2d = self._cond_for_all_horizons(x_context)               # [B*H, cond]
+        cond2d = self._cond_for_all_horizons(x_context)  # [B*H, cond]
         H = self.pred_len
 
         outs = []
         for _ in range(n_samples):
             u = torch.randn(B * H, C, device=x_context.device, dtype=x_context.dtype)
-            e2d, _ = self.dep_flow.forward(u, cond=cond2d)            # [B*H,C]
+            e2d, _ = self.dep_flow.forward(u, cond=cond2d)  # [B*H,C]
             outs.append(e2d.reshape(B, H, C))
         return torch.stack(outs, dim=0)
 
@@ -410,30 +455,34 @@ class eSIKAE_CorrFlowTSF(nn.Module):
         self,
         x_context: torch.Tensor,
         y_future: torch.Tensor,
-        # keep your training-loop signature compatible
         distill_weight: float = 0.0,
         global_stab_weight: float = 0.0,
-        # new weights
         depflow_weight: float = 1.0,
         corr_weight: float = 1.0,
         hsic_weight: float = 0.1,
     ) -> Tuple[torch.Tensor, ForecastOut]:
         """
         Total loss = MSE(mu, y) + depflow_weight*NLL(residual) + corr_weight*Lcorr + hsic_weight*Lhsic
-        corr/hsic are matched on RESIDUALS (where dependence lives), using a fresh sample from the flow.
+
+        SPEED:
+          - corr on <= self.corr_max_h horizons
+          - hsic on <= self.hsic_max_h horizons and <= self.hsic_batch_cap batch samples
         """
         mu = self._core_mu_forecast(x_context)
         base_mse = F.mse_loss(mu, y_future)
 
-        # flow NLL on true residuals
         resid_nll = self.depflow_residual_nll(x_context, mu, y_future)
 
-        # dependence matching: compare true residual dependence vs sampled residual dependence
-        e_true = (y_future - mu).detach()  # target dependence
-        e_samp = self.sample_residuals(x_context, n_samples=1)[0]  # [B,H,C]
+        e_true = (y_future - mu).detach()
+        e_samp = self.sample_residuals(x_context, n_samples=1)[0]
 
-        corr_l = corr_matrix_loss(e_samp, e_true)
-        hsic_l = hsic_pairwise_match_loss(e_samp, e_true, n_pairs=self.hsic_pairs)
+        corr_l = corr_matrix_loss(e_samp, e_true, max_h=self.corr_max_h)
+        hsic_l = hsic_pairwise_match_loss(
+            e_samp, e_true,
+            n_pairs=self.hsic_pairs,
+            max_h=self.hsic_max_h,
+            batch_cap=self.hsic_batch_cap,
+        )
 
         total = base_mse + depflow_weight * resid_nll + corr_weight * corr_l + hsic_weight * hsic_l
 
