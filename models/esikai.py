@@ -1,249 +1,48 @@
 # esikai.py --------------------------------------------------------------
-# Extended Slim Invertible Koopman Auto-Encoder (eSIKAE) + Forecasting Upgrade
+# Extended Slim Invertible Koopman Auto-Encoder (eSIKAE)
 # ----------------------------------------------------------------------
-# Option A IMPLEMENTED (for ETT/ECL/Traffic/Weather/ILI/...):
-#   Block-diagonal (per group) Koopman dynamics + low-rank GLOBAL coupling
 #
-# SPEED UPDATE (GPU-friendly):
-#   - Cache K = expm(A*dt) ONCE per rollout (per group x expert)
-#   - Vectorize expert application with einsum (no expert loop)
-#   - Vectorize group updates with einsum (no group loop inside horizon loop)
-#   - Compute beta once per rollout
-#
-# AMP/NaN FIX (best-practice, minimal, does NOT change the model structure):
-#   - RealNVP: clamp sig + exp() in fp32 (prevents fp16 overflow)
-#   - matrix_exp: always compute in fp32 (prevents fp16 NaNs)
-#   - RevIN stats: mean/std in fp32
-#   - NLL: compute in fp32 + clamp final log_sigma
-#
-# LOSS SCALE FIX (the important one):
-#   - Compute Gaussian NLL in RevIN-normalized space (stable scale)
-#   - Still return mu/log_sigma in original scale for evaluation
+#   1. Adaptive Residual Gate (low-cost non-stationarity)
+#        • mode="scalar" – 1 learnable logit parameter (as in SIKAE+)
+#        • mode="state"  – α(z_t)=σ(wᵀ z_t + b) adds d+1 params
+#   2. Closed-form α update (optional faster training for scalar gate)
+#   3. Uncertainty-aware decoding via latent sampling
+#   4. Spectral diagnostics helpers (radius, eigenvalues)
+#   5. Optional seasonal Koopman subspace with learned frequencies
+#      and radial regularisation (eigenvalues nudged to |λ|≈1)
+#   6. Stability-aware regularisation via approximate spectral radius
+#      of (1-α)I + αK when gate_mode="scalar"
+#   7. Efficient inverse of residual maps using Woodbury + 2×2 blocks
+#      (O(d·r²) instead of O(d³))
+#   8. Hybrid latent residual head over Koopman trajectory
+#      (ẑ = z + r(z) before decoding)
+#   9. NEW: Orthogonality regulariser between r(z) and Kz
+#      (residual learns only Koopman-orthogonal corrections)
 # ----------------------------------------------------------------------
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Optional, Tuple, List
-
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.distributions.multivariate_normal import MultivariateNormal
 
-
-# -----------------------------
-# Numeric safety constants
-# -----------------------------
-_SIG_CLAMP = 7.0                 # for RNVP exp(sig) safety (AMP)
-_LOGSIGMA_CLAMP = (-15.0, 10.0)  # generic clamp for log_sigma in NLL
-_MIN_REVIN_STD = 1e-3            # avoid tiny std -> exploding normalized targets
+from AIKAE.models.NICE import stacked_NICE
+from AIKAE.models.RealNVP import stacked_NVP
 
 
-# ======================================================================
-# Inline AIKAE flows (so you DON'T need: AIKAE.models.NICE / RealNVP)
-# ======================================================================
-
-class NICE(nn.Module):
-    def __init__(self, d, k, hidden, base_dist, even_odd=False):
-        super().__init__()
-        self.d, self.k = d, k
-        self.net = nn.Sequential(
-            nn.Linear(k, hidden),
-            nn.LeakyReLU(),
-            nn.Linear(hidden, d - k),
-        )
-        self.base_dist = base_dist
-        self.even_odd = even_odd
-
-    def forward(self, x, flip=False):
-        if not self.even_odd:
-            x1, x2 = x[:, : x.shape[1] // 2], x[:, x.shape[1] // 2 :]
-        else:
-            x1, x2 = x[:, ::2], x[:, 1::2]
-
-        if flip:
-            x2, x1 = x1, x2
-
-        z1, z2 = x1, x2 + self.net(x1)
-
-        if flip:
-            z2, z1 = z1, z2
-
-        z_hat = torch.cat([z1, z2], dim=-1)
-        return z_hat, 1  # constant
-
-    def inverse(self, z, flip=False):
-        if not self.even_odd:
-            z1, z2 = z[:, : z.shape[1] // 2], z[:, z.shape[1] // 2 :]
-        else:
-            z1, z2 = z[:, ::2], z[:, 1::2]
-
-        if flip:
-            z2, z1 = z1, z2
-
-        x1 = z1
-        x2 = z2 - self.net(z1)
-
-        if flip:
-            x2, x1 = x1, x2
-
-        if not self.even_odd:
-            return torch.cat([x1, x2], -1)
-        else:
-            temp1 = torch.zeros_like(torch.cat([x1, x2], -1))
-            temp2 = torch.zeros_like(torch.cat([x1, x2], -1))
-            temp1[:, ::2] = x1
-            temp2[:, 1::2] = x2
-            return temp1 + temp2
-
-
-class stacked_NICE(nn.Module):
-    def __init__(self, d, k, hidden, n, base_dist, even_odd=False):
-        super().__init__()
-        self.bijectors = nn.ModuleList(
-            [
-                NICE(
-                    d,
-                    k + ((i % 2) * (d % 2)),
-                    hidden=hidden,
-                    base_dist=base_dist,
-                    even_odd=even_odd,
-                )
-                for i in range(n)
-            ]
-        )
-        self.flips = [True if i % 2 else False for i in range(n)]
-        self.base_dist = base_dist
-
-    def forward(self, x):
-        for bijector, f in zip(self.bijectors, self.flips):
-            x, _ = bijector(x, flip=f)
-        return x, torch.zeros_like(x[:, 0])
-
-    def inverse(self, z):
-        for bijector, f in zip(reversed(self.bijectors), reversed(self.flips)):
-            z = bijector.inverse(z, flip=f)
-        return z
-
-
-class R_NVP(nn.Module):
-    def __init__(self, d, k, hidden, base_dist, even_odd=False):
-        super().__init__()
-        self.d, self.k = d, k
-        self.base_dist = base_dist
-        self.even_odd = even_odd
-
-        self.sig_net = nn.Sequential(
-            nn.Linear(k, hidden),
-            nn.LeakyReLU(),
-            nn.Linear(hidden, d - k),
-        )
-        self.mu_net = nn.Sequential(
-            nn.Linear(k, hidden),
-            nn.LeakyReLU(),
-            nn.Linear(hidden, d - k),
-        )
-
-    def forward(self, x, flip=False):
-        if not self.even_odd:
-            x1, x2 = x[:, : x.shape[1] // 2], x[:, x.shape[1] // 2 :]
-        else:
-            x1, x2 = x[:, ::2], x[:, 1::2]
-
-        if flip:
-            x2, x1 = x1, x2
-
-        sig = self.sig_net(x1)
-        sig = sig.clamp(-_SIG_CLAMP, _SIG_CLAMP)
-        scale = torch.exp(sig.float()).to(sig.dtype)  # exp in fp32 -> back
-
-        mu = self.mu_net(x1)
-        z1, z2 = x1, x2 * scale + mu
-
-        if flip:
-            z2, z1 = z1, z2
-
-        z_hat = torch.cat([z1, z2], dim=-1)
-        log_jacob = sig.sum(-1)
-        return z_hat, log_jacob
-
-    def inverse(self, Z, flip=False):
-        if not self.even_odd:
-            z1, z2 = Z[:, : Z.shape[1] // 2], Z[:, Z.shape[1] // 2 :]
-        else:
-            z1, z2 = Z[:, ::2], Z[:, 1::2]
-
-        if flip:
-            z2, z1 = z1, z2
-
-        x1 = z1
-        sig = self.sig_net(z1)
-        sig = sig.clamp(-_SIG_CLAMP, _SIG_CLAMP)
-        inv_scale = torch.exp((-sig).float()).to(sig.dtype)  # exp in fp32 -> back
-
-        mu = self.mu_net(z1)
-        x2 = (z2 - mu) * inv_scale
-
-        if flip:
-            x2, x1 = x1, x2
-
-        if not self.even_odd:
-            return torch.cat([x1, x2], -1)
-        else:
-            temp1 = torch.zeros_like(torch.cat([x1, x2], -1))
-            temp2 = torch.zeros_like(torch.cat([x1, x2], -1))
-            temp1[:, ::2] = x1
-            temp2[:, 1::2] = x2
-            return temp1 + temp2
-
-
-class stacked_NVP(nn.Module):
-    """
-    Correct is: `x, lj = bijector(x, flip=f)` and similarly in inverse.
-    """
-    def __init__(self, d, k, hidden, n, base_dist, even_odd=False):
-        super().__init__()
-        self.bijectors = nn.ModuleList(
-            [
-                R_NVP(
-                    d,
-                    k + ((i % 2) * (d % 2)),
-                    hidden=hidden,
-                    base_dist=base_dist,
-                    even_odd=even_odd,
-                )
-                for i in range(n)
-            ]
-        )
-        self.flips = [True if i % 2 else False for i in range(n)]
-        self.base_dist = base_dist
-
-    def forward(self, x):
-        log_jacobs = []
-        for bijector, f in zip(self.bijectors, self.flips):
-            x, lj = bijector(x, flip=f)
-            log_jacobs.append(lj)
-        return x, sum(log_jacobs)
-
-    def inverse(self, z):
-        for bijector, f in zip(reversed(self.bijectors), reversed(self.flips)):
-            z = bijector.inverse(z, flip=f)
-        return z
-
-
-# ======================================================================
-# Original Koopman modules (one-step vector model)
-# ======================================================================
-
+# --------------------------------------------------------------------- #
+# Low-rank Koopman operator K = U Vᵀ                                   #
+# --------------------------------------------------------------------- #
 class LowRankK(nn.Module):
-    """Low-rank Koopman operator with rank r ≪ d."""
+    """Low-rank Koopman operator with rank *r* ≪ *d*."""
+
     def __init__(self, d: int, r: int = 16, orthogonal_init: bool = False):
         super().__init__()
         self.d, self.r = d, r
         self.U = nn.Parameter(torch.randn(d, r) / math.sqrt(d))
         self.V = nn.Parameter(torch.randn(d, r) / math.sqrt(d))
+
         if orthogonal_init:
             with torch.no_grad():
                 q, _ = torch.linalg.qr(torch.randn(d, r))
@@ -251,22 +50,174 @@ class LowRankK(nn.Module):
                 q, _ = torch.linalg.qr(torch.randn(d, r))
                 self.V.copy_(q)
 
+    # — helpers — ----------------------------------------------------- #
     def mat(self, detach: bool = True) -> torch.Tensor:
+        """Return the full K = U Vᵀ matrix."""
         M = self.U @ self.V.T
         return M.detach() if detach else M
 
+    # — forward / inverse — ------------------------------------------ #
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        K = self.mat(detach=False)
+        """
+        Apply K to batch z in R^{B x d}.
+
+        With row-vectors, z_next = z Kᵀ, so we use self.mat().T here.
+        """
+        K = self.mat(detach=False)  # (d, d)
         return z @ K.T
 
     def inverse(self, z: torch.Tensor) -> torch.Tensor:
+        """Pseudo-inverse: z_prev ≈ z · K^{-T} using pinv(K)."""
         K = self.mat(detach=False)
         K_inv = torch.linalg.pinv(K)
         return z @ K_inv.T
 
 
+# --------------------------------------------------------------------- #
+# Seasonal + low-rank Koopman: explicit 2D oscillators                  #
+# --------------------------------------------------------------------- #
+class SeasonalLowRankK(nn.Module):
+    r"""
+    Koopman operator with:
+
+      • First 2 * n_seasonal_pairs dims = 2D oscillators
+            z_{t+1}^{(i)} = ρ_i R(ω_i) z_t^{(i)}
+        where R(ω_i) is a rotation, ρ_i = exp(log_radial_i).
+
+      • Remaining dims updated by a low-rank operator (optional).
+
+    This gives a learned seasonal subspace (oscillatory eigenvalues),
+    while the low-rank tail can handle trend / non-seasonal structure.
+    """
+
+    def __init__(
+        self,
+        d: int,
+        r: int = 16,
+        n_seasonal_pairs: int = 1,
+        orthogonal_init: bool = False,
+    ):
+        super().__init__()
+        assert 2 * n_seasonal_pairs <= d, "Not enough dims for requested seasonal pairs."
+        self.d = d
+        self.r = r
+        self.n_seasonal_pairs = n_seasonal_pairs
+
+        # Frequencies ω_i (unconstrained) and radial log-scales log ρ_i
+        # λ_i = ρ_i e^{± i ω_i}, with ρ_i = exp(log_radial_i)
+        self.omega = nn.Parameter(torch.randn(n_seasonal_pairs))
+        self.log_radial = nn.Parameter(torch.zeros(n_seasonal_pairs))
+
+        # Remaining dims get a low-rank operator
+        remaining_dim = d - 2 * n_seasonal_pairs
+        self.remaining_dim = remaining_dim
+        if remaining_dim > 0:
+            self.lowrank = LowRankK(remaining_dim, r, orthogonal_init)
+        else:
+            self.lowrank = None
+
+    # — seasonal matrix construction --------------------------------- #
+    def mat_seasonal(self) -> torch.Tensor:
+        """
+        Build the full K matrix explicitly:
+          top-left block = block-diagonal (ρ_i R(ω_i))
+          bottom-right block = low-rank K on remaining dims.
+        """
+        device = self.omega.device
+        d = self.d
+        p = self.n_seasonal_pairs
+
+        K = torch.eye(d, device=device)
+
+        cos = torch.cos(self.omega)          # (p,)
+        sin = torch.sin(self.omega)          # (p,)
+        radial = torch.exp(self.log_radial)  # (p,)
+
+        for i in range(p):
+            c = cos[i]
+            s = sin[i]
+            ρ = radial[i]
+            block = ρ * torch.tensor([[c, -s], [s, c]], device=device)
+            K[2 * i : 2 * i + 2, 2 * i : 2 * i + 2] = block
+
+        if self.lowrank is not None:
+            K_rem = self.lowrank.mat(detach=False)
+            K[2 * p :, 2 * p :] = K_rem
+
+        return K
+
+    def mat(self, detach: bool = True) -> torch.Tensor:
+        M = self.mat_seasonal()
+        return M.detach() if detach else M
+
+    # — forward ------------------------------------------------------- #
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Apply seasonal rotations on first 2p dims and low-rank map
+        on the rest. Works in batch with row-vectors.
+        """
+        B, D = z.shape
+        p = self.n_seasonal_pairs
+
+        # Split seasonal vs remaining
+        z_season = z[:, : 2 * p]                     # (B, 2p)
+        z_rest = z[:, 2 * p :] if self.remaining_dim > 0 else None
+
+        # Seasonal part: reshape to (B, p, 2) to apply each rotation
+        z_season = z_season.view(B, p, 2)
+
+        cos = torch.cos(self.omega).view(1, p, 1)
+        sin = torch.sin(self.omega).view(1, p, 1)
+        radial = torch.exp(self.log_radial).view(1, p, 1)
+
+        x = z_season[..., 0:1]  # (B, p, 1)
+        y = z_season[..., 1:2]  # (B, p, 1)
+
+        x_new = radial * (cos * x - sin * y)
+        y_new = radial * (sin * x + cos * y)
+
+        z_season_new = torch.cat([x_new, y_new], dim=-1).view(B, 2 * p)
+
+        if self.remaining_dim > 0:
+            z_rest_new = self.lowrank(z_rest)
+            return torch.cat([z_season_new, z_rest_new], dim=-1)
+        else:
+            return z_season_new
+
+    # — regulariser for seasonal eigenvalues -------------------------- #
+    def seasonal_reg_loss(self) -> torch.Tensor:
+        """
+        Penalise deviation of seasonal eigenvalue magnitudes from 1:
+
+          λ_i = exp(log_radial_i) e^{± i ω_i}
+          |λ_i| = exp(log_radial_i)
+
+        We encourage log_radial_i ≈ 0 ⇒ |λ_i| ≈ 1 (pure oscillation).
+        """
+        return (self.log_radial ** 2).mean()
+
+    def seasonal_eigenvalues(self) -> torch.Tensor:
+        """
+        Return the 2 * n_seasonal_pairs complex eigenvalues of the
+        oscillator blocks: λ_i, λ̄_i for i=1..p.
+        """
+        ρ = torch.exp(self.log_radial)
+        ω = self.omega
+        eigs_pos = ρ * torch.exp(1j * ω)
+        eigs_neg = ρ * torch.exp(-1j * ω)
+        return torch.stack([eigs_pos, eigs_neg], dim=-1).reshape(-1)
+
+
+# --------------------------------------------------------------------- #
+# Adaptive residual gate α                                             #
+# --------------------------------------------------------------------- #
 class AlphaGate(nn.Module):
-    """Adaptive blend coefficient α ∈ (0, 1)."""
+    """Adaptive blend coefficient α ∈ (0, 1).
+
+    mode="scalar" (default) – single learnable logit parameter (≈ SIKAE+)
+    mode="state"  – α(z_t)=σ(wᵀ z_t + b) adds d+1 params; tiny overhead.
+    """
+
     def __init__(self, d: int, mode: str = "scalar"):
         super().__init__()
         mode = mode.lower()
@@ -274,39 +225,188 @@ class AlphaGate(nn.Module):
             raise ValueError("mode must be 'scalar' or 'state'")
         self.mode = mode
         if mode == "scalar":
-            self.logit_alpha = nn.Parameter(torch.zeros(()))
-        else:
+            self.logit_alpha = nn.Parameter(torch.zeros(()))  # α≈0.5
+        else:  # state-wise
             self.w = nn.Parameter(torch.randn(d) / math.sqrt(d))
             self.b = nn.Parameter(torch.zeros(()))
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """Return α with shape (batch, 1)."""
         if self.mode == "scalar":
-            alpha = torch.sigmoid(self.logit_alpha)
-            return alpha.expand(z.shape[0], 1)
-        alpha = torch.sigmoid(z @ self.w + self.b)
-        return alpha.unsqueeze(-1)
+            α = torch.sigmoid(self.logit_alpha)
+            return α.expand(z.shape[0], 1)
+        else:
+            α = torch.sigmoid(z @ self.w + self.b)  # (batch,)
+            return α.unsqueeze(-1)
+
+    def scalar(self) -> float:
+        """Return α as python float (scalar mode only)."""
+        if self.mode != "scalar":
+            raise RuntimeError("scalar() only valid in scalar mode")
+        return torch.sigmoid(self.logit_alpha).item()
 
 
+# --------------------------------------------------------------------- #
+# Residual-gated Low-rank Koopman operator                              #
+# --------------------------------------------------------------------- #
 class ResidualLowRankK(nn.Module):
-    """z_{t+1} = (1-α)·z_t + α·Kz_t"""
-    def __init__(self, d: int, r: int = 16, gate_mode: str = "scalar", orthogonal_init: bool = False):
+    """z_{t+1} = (1-α)·z_t + α·Kz_t   with α from :class:`AlphaGate`."""
+
+    def __init__(
+        self,
+        d: int,
+        r: int = 16,
+        gate_mode: str = "scalar",
+        orthogonal_init: bool = False,
+    ):
         super().__init__()
         self.core = LowRankK(d, r, orthogonal_init)
         self.gate = AlphaGate(d, mode=gate_mode)
         self.d = d
 
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        alpha = self.gate(z)
-        return (1 - alpha) * z + alpha * self.core(z)
-
-    def stability_reg_loss(self, rho0: float = 1.0, n_power_iters: int = 5) -> torch.Tensor:
-        if self.gate.mode != "scalar":
-            return torch.tensor(0.0, device=self.core.U.device)
-        alpha = torch.sigmoid(self.gate.logit_alpha)
+    # — helpers — ----------------------------------------------------- #
+    def _blend_matrix(self, α: torch.Tensor) -> torch.Tensor:
+        """Return (1-α)I + αK for *scalar* α. Used for diagnostics only."""
         K = self.core.mat(detach=False)
+        return (1 - α) * torch.eye(self.d, device=K.device) + α * K
+
+    def spectral_radius(self) -> float:
+        """Spectral radius of mean blend (scalar mode only)."""
+        if self.gate.mode != "scalar":
+            raise RuntimeError("spectral_radius only in scalar mode")
+        α = torch.sigmoid(self.gate.logit_alpha).detach()
+        M = self._blend_matrix(α)
+        eigvals = torch.linalg.eigvals(M)
+        return eigvals.abs().max().item()
+
+    # — Woodbury inverse helper (single sample, column form) ---------- #
+    def _woodbury_inverse_mul_single(self, y: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+        """
+        Compute x = M^{-1} y for a *single* sample in column form,
+        where M = (1-α)I + α U Vᵀ and y has shape (d,) or (d,1).
+        """
+        U = self.core.U   # (d, r)
+        V = self.core.V   # (d, r)
+        d, r = U.shape
+
+        if y.ndim == 1:
+            Y = y.unsqueeze(1)    # (d,1)
+        else:
+            Y = y                # (d,1)
+
+        one_minus_alpha = 1.0 - alpha
+        one_minus_alpha = torch.clamp(one_minus_alpha, min=1e-6)
+        Dinv = 1.0 / one_minus_alpha
+
+        U_tilde = alpha * U              # (d,r)
+
+        DinvY = Dinv * Y                 # (d,1)
+        DinvU = Dinv * U_tilde           # (d,r)
+
+        Gram = torch.eye(r, device=Y.device, dtype=Y.dtype) + V.T @ DinvU  # (r,r)
+        RHS = V.T @ DinvY                # (r,1)
+
+        Z = torch.linalg.solve(Gram, RHS)  # (r,1)
+        term = DinvU @ Z                   # (d,1)
+        X = DinvY - term                   # (d,1)
+
+        return X.squeeze(1) if y.ndim == 1 else X
+
+    # — forward / inverse — ------------------------------------------ #
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        α = self.gate(z)  # (batch,1)
+        return (1 - α) * z + α * self.core(z)
+
+    def inverse(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Invert residual map using Woodbury.
+
+        We want z_prev such that z_prev Mᵀ ≈ z, where
+            M = (1-α)I + α U Vᵀ.
+
+        Implemented as:
+            z_prev[i]ᵀ = M_i^{-1} z[i]ᵀ
+        """
+        B, d = z.shape
+        assert d == self.d
+
+        # scalar gate: fully vectorised Woodbury
+        if self.gate.mode == "scalar":
+            alpha = torch.sigmoid(self.gate.logit_alpha)  # scalar
+
+            U = self.core.U
+            V = self.core.V
+            d, r = U.shape
+
+            Y = z.transpose(0, 1)  # (d,B)
+
+            one_minus_alpha = 1.0 - alpha
+            one_minus_alpha = torch.clamp(one_minus_alpha, min=1e-6)
+            Dinv = 1.0 / one_minus_alpha
+
+            U_tilde = alpha * U
+
+            DinvY = Dinv * Y           # (d,B)
+            DinvU = Dinv * U_tilde     # (d,r)
+
+            Gram = torch.eye(r, device=z.device, dtype=z.dtype) + V.T @ DinvU  # (r,r)
+            RHS = V.T @ DinvY          # (r,B)
+
+            Z = torch.linalg.solve(Gram, RHS)  # (r,B)
+            term = DinvU @ Z                  # (d,B)
+            X = DinvY - term                  # (d,B)
+
+            return X.transpose(0, 1)          # (B,d)
+
+        # state gate: per-sample Woodbury (still O(d r²), no d³)
+        else:
+            alphas = self.gate(z).squeeze(-1)   # (B,)
+            xs = []
+            for i in range(B):
+                y_i = z[i]                     # (d,)
+                alpha_i = alphas[i]
+                x_i = self._woodbury_inverse_mul_single(y_i, alpha_i)
+                xs.append(x_i.unsqueeze(0))
+            return torch.cat(xs, dim=0)        # (B,d)
+
+    # — optional closed-form α update (scalar mode) ------------------- #
+    @torch.no_grad()
+    def closed_form_alpha(self, z: torch.Tensor, z_target: torch.Tensor) -> float:
+        """Return analytic α* that minimises ‖(1-α)z + αKz − z_target‖²."""
+        if self.gate.mode != "scalar":
+            raise RuntimeError("closed_form_alpha only in scalar mode")
+        Kz = self.core(z)
+        num = ((z - Kz) * (z - z_target)).sum()
+        denom = ((z - Kz) ** 2).sum() + 1e-9
+        return (num / denom).clamp(0.0, 1.0).item()
+
+    def update_alpha(self, α_star: float, lr: float = 1e-2):
+        """Gradient-free, moving-average update of logit α toward α*."""
+        if self.gate.mode != "scalar":
+            return
+        α_current = torch.sigmoid(self.gate.logit_alpha).item()
+        α_new = (1 - lr) * α_current + lr * α_star
+        self.gate.logit_alpha.data.copy_(torch.logit(torch.tensor(α_new)))
+
+    # — stability regulariser (scalar mode only) ---------------------- #
+    def stability_reg_loss(self, rho0: float = 1.0, n_power_iters: int = 5) -> torch.Tensor:
+        """
+        Differentiable stability regulariser for scalar gate mode:
+
+            M = (1-α) I + α K
+            r ≈ largest singular value of M  (≥ spectral radius)
+
+        Penalty = max(0, r - rho0)^2.
+        """
+        if self.gate.mode != "scalar":
+            device = self.core.U.device
+            return torch.tensor(0.0, device=device)
+
+        α = torch.sigmoid(self.gate.logit_alpha)  # scalar with grad
+        K = self.core.mat(detach=False)           # (d,d) with grad
         d = K.shape[0]
         I = torch.eye(d, device=K.device, dtype=K.dtype)
-        M = (1.0 - alpha) * I + alpha * K
+        M = (1.0 - α) * I + α * K                 # (d,d)
 
         v = torch.randn(d, device=M.device, dtype=M.dtype)
         v = v / (v.norm() + 1e-9)
@@ -314,26 +414,304 @@ class ResidualLowRankK(nn.Module):
             v = M.T @ (M @ v)
             v = v / (v.norm() + 1e-9)
 
-        r = (M @ v).norm()
+        Mv = M @ v
+        r = Mv.norm()
         excess = torch.clamp(r - rho0, min=0.0)
         return excess ** 2
 
 
-class eSIKAE_OneStep(nn.Module):
-    """Extended Slim Invertible Koopman Auto-Encoder (one-step vector model)."""
+# --------------------------------------------------------------------- #
+# Residual-gated Seasonal Koopman operator                              #
+# --------------------------------------------------------------------- #
+class ResidualSeasonalK(nn.Module):
+    """
+    Residual-gated seasonal + low-rank Koopman:
+
+        z_{t+1} = (1-α_t) z_t + α_t K_seasonal z_t
+
+    where K_seasonal has explicit 2D oscillator blocks plus a low-rank
+    tail, and α_t comes from :class:`AlphaGate`.
+    """
+
+    def __init__(
+        self,
+        d: int,
+        r: int = 16,
+        n_seasonal_pairs: int = 1,
+        gate_mode: str = "scalar",
+        orthogonal_init: bool = False,
+    ):
+        super().__init__()
+        self.core = SeasonalLowRankK(d, r, n_seasonal_pairs, orthogonal_init)
+        self.gate = AlphaGate(d, mode=gate_mode)
+        self.d = d
+
+    # helpers
+    def _blend_matrix(self, α: torch.Tensor) -> torch.Tensor:
+        K = self.core.mat(detach=False)
+        return (1 - α) * torch.eye(self.d, device=K.device) + α * K
+
+    def spectral_radius(self) -> float:
+        if self.gate.mode != "scalar":
+            raise RuntimeError("spectral_radius only in scalar mode")
+        α = torch.sigmoid(self.gate.logit_alpha).detach()
+        M = self._blend_matrix(α)
+        eigvals = torch.linalg.eigvals(M)
+        return eigvals.abs().max().item()
+
+    # --- seasonal 2×2 block inverse for scalar gate ----------------- #
+    def _invert_seasonal_block_scalar(self, z_season: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+        """
+        Invert M_season = (1-α)I_2p + α B on seasonal block, scalar α.
+        z_season: (B, 2p) -> returns (B, 2p)
+        """
+        B, two_p = z_season.shape
+        p = self.core.n_seasonal_pairs
+        assert two_p == 2 * p
+
+        z_season = z_season.view(B, p, 2)    # (B,p,2)
+
+        cos = torch.cos(self.core.omega)     # (p,)
+        sin = torch.sin(self.core.omega)     # (p,)
+        radial = torch.exp(self.core.log_radial)  # (p,)
+
+        alpha = alpha.to(z_season.device)
+        # scalars per pair
+        a = (1.0 - alpha) + alpha * radial * cos  # (p,)
+        kappa = alpha * radial * sin              # (p,)
+
+        # reshape for broadcasting over batch
+        a = a.view(1, p)       # (1,p)
+        kappa = kappa.view(1, p)
+        det = a * a + kappa * kappa + 1e-9   # (1,p)
+
+        y1 = z_season[..., 0]  # (B,p)
+        y2 = z_season[..., 1]  # (B,p)
+
+        x1 = (a * y1 + kappa * y2) / det
+        x2 = (-kappa * y1 + a * y2) / det
+
+        x_season = torch.stack([x1, x2], dim=-1).view(B, 2 * p)
+        return x_season
+
+    # --- seasonal 2×2 block inverse for single sample ---------------- #
+    def _invert_seasonal_block_single(self, y_season: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+        """
+        Single-sample inversion on seasonal block.
+        y_season: (2p,) -> returns (2p,)
+        """
+        two_p = y_season.shape[0]
+        p = self.core.n_seasonal_pairs
+        assert two_p == 2 * p
+
+        cos = torch.cos(self.core.omega)     # (p,)
+        sin = torch.sin(self.core.omega)     # (p,)
+        radial = torch.exp(self.core.log_radial)  # (p,)
+
+        alpha = alpha.to(y_season.device)
+        a = (1.0 - alpha) + alpha * radial * cos   # (p,)
+        kappa = alpha * radial * sin               # (p,)
+        det = a * a + kappa * kappa + 1e-9         # (p,)
+
+        y_season = y_season.view(p, 2)    # (p,2)
+        y1 = y_season[:, 0]              # (p,)
+        y2 = y_season[:, 1]              # (p,)
+
+        x1 = (a * y1 + kappa * y2) / det
+        x2 = (-kappa * y1 + a * y2) / det
+
+        x_season = torch.stack([x1, x2], dim=-1).view(2 * p)
+        return x_season
+
+    # --- Woodbury for low-rank tail (single sample) ------------------ #
+    def _woodbury_inverse_tail_single(self, y_rest: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+        """
+        Compute x_rest = M_tail^{-1} y_rest where
+          M_tail = (1-α)I_m + α U Vᵀ   on the remaining dims.
+        y_rest: (m,) -> returns (m,)
+        """
+        lowrank = self.core.lowrank
+        U = lowrank.U  # (m,r)
+        V = lowrank.V  # (m,r)
+        m, r = U.shape
+
+        if y_rest.ndim == 1:
+            Y = y_rest.unsqueeze(1)   # (m,1)
+        else:
+            Y = y_rest
+
+        alpha = alpha.to(Y.device)
+        one_minus_alpha = 1.0 - alpha
+        one_minus_alpha = torch.clamp(one_minus_alpha, min=1e-6)
+        Dinv = 1.0 / one_minus_alpha
+
+        U_tilde = alpha * U
+
+        DinvY = Dinv * Y          # (m,1)
+        DinvU = Dinv * U_tilde    # (m,r)
+
+        Gram = torch.eye(r, device=Y.device, dtype=Y.dtype) + V.T @ DinvU  # (r,r)
+        RHS = V.T @ DinvY        # (r,1)
+
+        Z = torch.linalg.solve(Gram, RHS)  # (r,1)
+        term = DinvU @ Z                   # (m,1)
+        X = DinvY - term                   # (m,1)
+
+        return X.squeeze(1) if y_rest.ndim == 1 else X
+
+    # --- forward / inverse ------------------------------------------ #
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        α = self.gate(z)  # (batch,1)
+        return (1 - α) * z + α * self.core(z)
+
+    def inverse(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Invert residual seasonal map using block structure:
+
+          M = diag(M_season, M_tail)
+          M_season = (1-α)I_2p + α B   (2×2 oscillators)
+          M_tail   = (1-α)I_m + α U Vᵀ (low-rank tail)
+
+        Uses exact 2×2 inverses for seasonal block and Woodbury for tail.
+        """
+        B, d = z.shape
+        assert d == self.d
+        p = self.core.n_seasonal_pairs
+        m = self.core.remaining_dim
+        two_p = 2 * p
+
+        # scalar gate: vectorised inversion
+        if self.gate.mode == "scalar":
+            alpha = torch.sigmoid(self.gate.logit_alpha)
+
+            z_season = z[:, :two_p] if p > 0 else None
+            z_rest = z[:, two_p:] if m > 0 else None
+
+            if p > 0:
+                x_season = self._invert_seasonal_block_scalar(z_season, alpha)
+            else:
+                x_season = None
+
+            if m > 0 and self.core.lowrank is not None:
+                lowrank = self.core.lowrank
+                U = lowrank.U
+                V = lowrank.V
+                m, r = U.shape
+
+                Y = z_rest.transpose(0, 1)  # (m,B)
+
+                alpha = alpha.to(Y.device)
+                one_minus_alpha = 1.0 - alpha
+                one_minus_alpha = torch.clamp(one_minus_alpha, min=1e-6)
+                Dinv = 1.0 / one_minus_alpha
+
+                U_tilde = alpha * U
+
+                DinvY = Dinv * Y           # (m,B)
+                DinvU = Dinv * U_tilde     # (m,r)
+
+                Gram = torch.eye(r, device=Y.device, dtype=Y.dtype) + V.T @ DinvU  # (r,r)
+                RHS = V.T @ DinvY          # (r,B)
+
+                Z = torch.linalg.solve(Gram, RHS)  # (r,B)
+                term = DinvU @ Z                  # (m,B)
+                X_tail = DinvY - term             # (m,B)
+
+                x_rest = X_tail.transpose(0, 1)   # (B,m)
+            else:
+                x_rest = None
+
+            if p > 0 and m > 0:
+                return torch.cat([x_season, x_rest], dim=-1)
+            elif p > 0:
+                return x_season
+            else:
+                return x_rest
+
+        # state gate: per-sample inversion (still O(d r²))
+        else:
+            alphas = self.gate(z).squeeze(-1)  # (B,)
+            xs = []
+            for i in range(B):
+                y_i = z[i]                     # (d,)
+                alpha_i = alphas[i]
+
+                if p > 0:
+                    y_season_i = y_i[:two_p]
+                    x_season_i = self._invert_seasonal_block_single(y_season_i, alpha_i)
+                else:
+                    x_season_i = y_i.new_zeros(0)
+
+                if m > 0 and self.core.lowrank is not None:
+                    y_rest_i = y_i[two_p:]
+                    x_rest_i = self._woodbury_inverse_tail_single(y_rest_i, alpha_i)
+                    x_i = torch.cat([x_season_i, x_rest_i], dim=0)
+                else:
+                    x_i = x_season_i
+
+                xs.append(x_i.unsqueeze(0))
+
+            return torch.cat(xs, dim=0)  # (B,d)
+
+    # propagate seasonal regulariser
+    def seasonal_reg_loss(self) -> torch.Tensor:
+        return self.core.seasonal_reg_loss()
+
+    # stability regulariser, same idea as ResidualLowRankK
+    def stability_reg_loss(self, rho0: float = 1.0, n_power_iters: int = 5) -> torch.Tensor:
+        """
+        Stability regulariser as in ResidualLowRankK, but with seasonal K.
+        Only defined for scalar gate mode.
+        """
+        if self.gate.mode != "scalar":
+            device = self.core.omega.device
+            return torch.tensor(0.0, device=device)
+
+        α = torch.sigmoid(self.gate.logit_alpha)
+        K = self.core.mat(detach=False)
+        d = K.shape[0]
+        I = torch.eye(d, device=K.device, dtype=K.dtype)
+        M = (1.0 - α) * I + α * K
+
+        v = torch.randn(d, device=M.device, dtype=M.dtype)
+        v = v / (v.norm() + 1e-9)
+        for _ in range(n_power_iters):
+            v = M.T @ (M @ v)
+            v = v / (v.norm() + 1e-9)
+
+        Mv = M @ v
+        r = Mv.norm()
+        excess = torch.clamp(r - rho0, min=0.0)
+        return excess ** 2
+
+
+# --------------------------------------------------------------------- #
+# eSIKAE                                                                #
+# --------------------------------------------------------------------- #
+class eSIKAE(nn.Module):
+    """**eSIKAE** – Extended Slim Invertible Koopman Auto-Encoder.
+
+    Extras are controlled by arguments; setting them to defaults
+    reproduces original SIKAE behaviour (except for class name).
+    """
+
     def __init__(
         self,
         input_dim: int,
         hidden_dim: int = 64,
         n_layers_encoder: int = 3,
         rank: int = 16,
-        residual: bool | str = "scalar",
+        residual: bool | str = "scalar",  # False | "scalar" | "state"
         share_coup: bool = True,
         even_odd: bool = False,
         flow: str = "RNVP",
         device: str = "cpu",
-        positive_nonlin=torch.abs,
+        # compatibility with original SIKAE
+        positive_nonlin = torch.abs,
         bounded: bool = False,
+        # NEW: seasonal Koopman subspace
+        n_seasonal_pairs: int = 0,
+        # NEW: hybrid latent residual head on decode path
         use_latent_residual: bool = True,
         residual_hidden_dim: int | None = None,
     ):
@@ -343,11 +721,12 @@ class eSIKAE_OneStep(nn.Module):
         self.device = device
         self.positive_nonlin = positive_nonlin
         self.bounded = bounded
+        self.n_seasonal_pairs = n_seasonal_pairs
         self.use_latent_residual = use_latent_residual
 
+        # — invertible encoder — ------------------------------------- #
         base_dist = MultivariateNormal(torch.zeros(self.latent_dim), torch.eye(self.latent_dim))
         Flow = stacked_NVP if flow.upper() == "RNVP" else stacked_NICE
-
         self.invertible_encoder = Flow(
             input_dim,
             input_dim // 2,
@@ -357,18 +736,30 @@ class eSIKAE_OneStep(nn.Module):
             even_odd=even_odd,
         ).to(device)
 
+        # optional weight sharing
         if share_coup:
             attr = "coupling" if hasattr(self.invertible_encoder, "coupling") else "bijectors"
             blocks = getattr(self.invertible_encoder, attr)
             shared = blocks[0]
             setattr(self.invertible_encoder, attr, nn.ModuleList([shared] * n_layers_encoder))
 
-        if residual:
-            mode = residual if isinstance(residual, str) else "scalar"
-            self.K = ResidualLowRankK(self.latent_dim, rank, mode).to(device)
+        # — Koopman dynamics — --------------------------------------- #
+        if n_seasonal_pairs > 0:
+            # Seasonal + low-rank Koopman core
+            if residual:
+                mode = residual if isinstance(residual, str) else "scalar"
+                self.K = ResidualSeasonalK(self.latent_dim, rank, n_seasonal_pairs, mode).to(device)
+            else:
+                self.K = SeasonalLowRankK(self.latent_dim, rank, n_seasonal_pairs).to(device)
         else:
-            self.K = LowRankK(self.latent_dim, rank).to(device)
+            # Pure low-rank Koopman core
+            if residual:
+                mode = residual if isinstance(residual, str) else "scalar"
+                self.K = ResidualLowRankK(self.latent_dim, rank, mode).to(device)
+            else:
+                self.K = LowRankK(self.latent_dim, rank).to(device)
 
+        # --- NEW: latent residual head (hybrid Koopman + AR) -------- #
         if self.use_latent_residual:
             h = residual_hidden_dim or self.latent_dim
             self.residual_head = nn.Sequential(
@@ -376,701 +767,258 @@ class eSIKAE_OneStep(nn.Module):
                 nn.ReLU(),
                 nn.Linear(h, self.latent_dim),
             )
+            # Start as near-identity: last layer = 0 => z + 0 initially
             nn.init.zeros_(self.residual_head[-1].weight)
             nn.init.zeros_(self.residual_head[-1].bias)
         else:
             self.residual_head = None
 
+        # save base distribution for sampling
         self._base_dist = base_dist
 
+    # — internal helper: apply latent residual ----------------------- #
     def _apply_latent_residual(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Hybrid latent head:
+          z_hat = z + r(z),
+        where r is a small MLP. If disabled or None, returns z.
+        """
         if (not self.use_latent_residual) or (self.residual_head is None):
             return z
         return z + self.residual_head(z)
 
+    # — encode / decode — ------------------------------------------- #
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         z, _ = self.invertible_encoder(x)
         return z
 
     def decode(self, z: torch.Tensor, use_residual: bool = True) -> torch.Tensor:
+        """
+        Decode latent z to x.
+
+        If use_residual=True (default), apply the hybrid latent residual
+        head z -> z + r(z) *before* inverting the flow. This means:
+
+            • During forecasting: decode(K^k φ(x_t)) gets an extra
+              non-linear correction in latent.
+            • At initialisation, r ≈ 0 so behaviour is identical to
+              the original pure-flow decode.
+
+        You can call decode(z, use_residual=False) if you ever want the
+        raw inverse flow without the residual correction.
+        """
         if use_residual:
             z = self._apply_latent_residual(z)
         return self.invertible_encoder.inverse(z)
 
     def sample_decode(self, z: torch.Tensor, n_samples: int = 20) -> torch.Tensor:
+        """Return *n_samples* decoded trajectories for uncertainty bands."""
         x_samples = []
-        B = z.shape[0]
         for _ in range(n_samples):
-            noise = self._base_dist.sample(torch.Size([B])).to(z.device)
+            noise = self._base_dist.sample(z.shape[0]).to(z.device)
             z_noisy = z + noise
             z_noisy = self._apply_latent_residual(z_noisy)
             x_samples.append(self.invertible_encoder.inverse(z_noisy))
-        return torch.stack(x_samples, 0)
+        return torch.stack(x_samples, 0)  # (n_samples, batch, dim)
 
+    # — single-step dynamics — -------------------------------------- #
     def one_step_ahead(self, z: torch.Tensor) -> torch.Tensor:
         return self.K(z)
 
     def forward(self, x: torch.Tensor):
         z = self.encode(x)
         z_next = self.one_step_ahead(z)
+        # forward decode uses the *hybrid* path by default
         x_next = self.decode(z_next, use_residual=True)
         return x_next, z, z_next
 
+    # --- NEW: orthogonality regulariser between r(z) and Kz -------- #
+    def latent_residual_orthogonal_loss(
+        self,
+        z: torch.Tensor,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        """
+        Enforce that the latent residual r(z) is (approximately)
+        orthogonal to the Koopman update Kz.
+
+            r(z) = residual_head(z)
+            Kz   = one_step_ahead(z)
+
+        We minimise the squared cosine between r(z) and Kz:
+
+            cosθ = <r_norm, Kz_norm>
+            loss = E[ cosθ^2 ]
+
+        Implementation detail:
+        - Gradients flow into residual_head.
+        - Kz is detached so the Koopman operator itself is not
+          distorted by this term (it keeps modelling the "linear"
+          part, residual learns the nonlinear correction).
+        """
+        if (not self.use_latent_residual) or (self.residual_head is None):
+            return torch.tensor(0.0, device=z.device)
+
+        # residual branch
+        r = self.residual_head(z)            # [N, d]
+        # Koopman branch (detached to avoid messing with K)
+        with torch.no_grad():
+            kz = self.one_step_ahead(z)      # [N, d]
+
+        # normalise vectors
+        r_norm = r / (r.norm(dim=-1, keepdim=True) + eps)
+        kz_norm = kz / (kz.norm(dim=-1, keepdim=True) + eps)
+
+        cos_theta = (r_norm * kz_norm).sum(dim=-1)   # [N]
+        loss = (cos_theta ** 2).mean()
+        return loss
+
+    # --- latent rollout with optional teacher forcing --------------- #
+    def latent_rollout(
+        self,
+        z0: torch.Tensor,
+        steps: int,
+        teacher_latents: torch.Tensor | None = None,
+        teacher_forcing_prob: float = 0.0,
+    ) -> torch.Tensor:
+        """
+        Roll out Koopman dynamics in latent space with optional
+        teacher forcing.
+
+        Args
+        ----
+        z0 : [N, d]
+            Initial latent state (flattened batch).
+        steps : int
+            Number of Koopman steps to roll out.
+        teacher_latents : [N, steps, d] or None
+            Encoded "ground-truth" latents φ(x_{t+k}) for k=1..steps.
+            If provided and teacher_forcing_prob > 0, we randomly
+            replace model rollouts with these during training.
+        teacher_forcing_prob : float
+            Probability p of using the teacher latent at each step
+            (per sample). If 0.0, pure rollout. If 1.0, full teacher.
+
+        Returns
+        -------
+        z_roll : [N, steps, d]
+            Latent trajectory.
+        """
+        z_curr = z0
+        zs = []
+
+        use_tf = (
+            (teacher_latents is not None)
+            and (teacher_forcing_prob > 0.0)
+            and self.training
+        )
+
+        for t in range(steps):
+            z_next_model = self.one_step_ahead(z_curr)  # [N, d]
+
+            if use_tf:
+                z_teacher_t = teacher_latents[:, t, :]  # [N, d]
+                if teacher_forcing_prob >= 1.0:
+                    z_next = z_teacher_t
+                else:
+                    mask = (
+                        torch.rand(
+                            z_next_model.shape[0],
+                            1,
+                            device=z_next_model.device,
+                            dtype=z_next_model.dtype,
+                        ) < teacher_forcing_prob
+                    ).float()
+                    z_next = mask * z_teacher_t + (1.0 - mask) * z_next_model
+            else:
+                z_next = z_next_model
+
+            zs.append(z_next)
+            z_curr = z_next
+
+        return torch.stack(zs, dim=1)  # [N, steps, d]
+
+    # — optimiser helper — ------------------------------------------ #
+    def configure_optimizers(
+        self,
+        lr: float = 1e-3,
+        K_lr: float | None = None,
+        weight_decay: float = 0.0,
+    ):
+        if K_lr is None:
+            K_lr = lr
+        params_core = [p for n, p in self.named_parameters() if not n.startswith("K.")]
+        opt = torch.optim.Adam(
+            [
+                {"params": params_core, "lr": lr, "weight_decay": weight_decay},
+                {"params": self.K.parameters(), "lr": K_lr, "weight_decay": weight_decay},
+            ]
+        )
+        return opt
+
+    # — diagnostics / regularisers — -------------------------------- #
+    def spectral_radius(self) -> float | None:
+        if hasattr(self.K, "spectral_radius"):
+            return self.K.spectral_radius()
+        return None
+
+    def seasonal_reg_loss(self) -> torch.Tensor:
+        """
+        Regulariser for seasonal eigenvalues. Returns a scalar tensor
+        (0.0 if no seasonal structure). Use in training as:
+
+            loss = loss_pred + λ_season * model.seasonal_reg_loss()
+        """
+        if hasattr(self.K, "seasonal_reg_loss"):
+            return self.K.seasonal_reg_loss()
+        if hasattr(self.K, "core") and hasattr(self.K.core, "seasonal_reg_loss"):
+            return self.K.core.seasonal_reg_loss()
+        return torch.tensor(0.0, device=self.device)
+
     def stability_reg_loss(self, rho0: float = 1.0, n_power_iters: int = 5) -> torch.Tensor:
+        """
+        Stability regulariser on the residual operator (1-α)I + αK.
+
+        Returns 0 if the underlying K does not implement
+        stability_reg_loss (e.g. non-residual or non-scalar-gate cases).
+
+        Use in training as:
+
+            loss = loss_pred
+                   + λ_season   * model.seasonal_reg_loss()
+                   + λ_stab     * model.stability_reg_loss()
+        """
         if hasattr(self.K, "stability_reg_loss"):
             return self.K.stability_reg_loss(rho0=rho0, n_power_iters=n_power_iters)
+        if hasattr(self.K, "core") and hasattr(self.K.core, "stability_reg_loss"):
+            return self.K.core.stability_reg_loss(rho0=rho0, n_power_iters=n_power_iters)
         return torch.tensor(0.0, device=self.device)
 
 
-# ======================================================================
-# Forecasting-native utilities (RevIN, patchify, probabilistic loss)
-# ======================================================================
-
-class RevIN(nn.Module):
-    """Reversible Instance Normalization for TS. x: (B,L,C)"""
-    def __init__(self, num_channels: int, affine: bool = True, eps: float = 1e-5):
-        super().__init__()
-        self.num_channels = num_channels
-        self.affine = affine
-        self.eps = eps
-        if affine:
-            self.gamma = nn.Parameter(torch.ones(1, 1, num_channels))
-            self.beta = nn.Parameter(torch.zeros(1, 1, num_channels))
-        else:
-            self.register_parameter("gamma", None)
-            self.register_parameter("beta", None)
-
-        self._last_mean = None
-        self._last_std = None
-
-    def forward(self, x: torch.Tensor, mode: str = "norm") -> torch.Tensor:
-        if mode == "norm":
-            # stats in fp32 for AMP safety
-            x32 = x.float()
-            mean = x32.mean(dim=1, keepdim=True)
-            std = x32.std(dim=1, keepdim=True).clamp_min(self.eps)
-            self._last_mean = mean.detach()
-            self._last_std = std.detach()
-
-            x_hat = (x32 - mean) / std
-            x_hat = x_hat.to(x.dtype)
-            if self.affine:
-                x_hat = x_hat * self.gamma + self.beta
-            return x_hat
-
-        elif mode == "denorm":
-            if self._last_mean is None or self._last_std is None:
-                raise RuntimeError("RevIN denorm called before norm.")
-
-            x_hat = x
-            if self.affine:
-                x_hat = (x_hat - self.beta) / (self.gamma + self.eps)
-
-            mean = self._last_mean
-            std = self._last_std
-            y = x_hat.float() * std + mean
-            return y.to(x.dtype)
-
-        else:
-            raise ValueError("mode must be 'norm' or 'denorm'")
-
-
-def patchify_nonoverlap(x: torch.Tensor, patch_len: int, pad: bool = True) -> Tuple[torch.Tensor, int]:
-    """
-    x: (B,L,C) -> patches: (B,C,N,P), stride=P.
-    Pad left with first timestep if needed.
-    """
-    B, L, C = x.shape
-    P = patch_len
-    if L % P != 0:
-        if not pad:
-            raise ValueError(f"context_len {L} must be divisible by patch_len {P} when pad=False.")
-        pad_len = P - (L % P)
-        left = x[:, :1, :].expand(B, pad_len, C)
-        x = torch.cat([left, x], dim=1)
-        L = L + pad_len
-    else:
-        pad_len = 0
-
-    N = L // P
-    patches = x.view(B, N, P, C).permute(0, 3, 1, 2).contiguous()  # (B,C,N,P)
-    return patches, pad_len
-
-
-def unpatchify_nonoverlap(patches: torch.Tensor, pad_len: int) -> torch.Tensor:
-    """patches: (B,C,N,P) -> x: (B,L,C)"""
-    B, C, N, P = patches.shape
-    x = patches.permute(0, 2, 3, 1).contiguous().view(B, N * P, C)
-    if pad_len > 0:
-        x = x[:, pad_len:, :]
-    return x
-
-
-def gaussian_nll(y: torch.Tensor, mu: torch.Tensor, log_sigma: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    # NLL in fp32 to avoid AMP overflow/underflow
-    y32 = y.float()
-    mu32 = mu.float()
-    ls32 = log_sigma.float().clamp(_LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1])
-    sigma = torch.exp(ls32).clamp_min(eps)
-    return (0.5 * math.log(2 * math.pi) + ls32 + 0.5 * ((y32 - mu32) / sigma) ** 2).mean()
-
-
-def gaussian_kl(mu_t, log_sigma_t, mu_s, log_sigma_s) -> torch.Tensor:
-    mt = mu_t.float()
-    ms = mu_s.float()
-    lt = log_sigma_t.float().clamp(_LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1])
-    ls = log_sigma_s.float().clamp(_LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1])
-    sigma_t2 = torch.exp(2 * lt)
-    sigma_s2 = torch.exp(2 * ls)
-    kl = (ls - lt) + (sigma_t2 + (mt - ms) ** 2) / (2 * sigma_s2) - 0.5
-    return kl.mean()
-
-
-# ======================================================================
-# Patch + var-token mixing blocks
-# ======================================================================
-
-class TokenMLPMixer(nn.Module):
-    def __init__(self, d_model: int, mlp_ratio: float = 2.0, dropout: float = 0.0):
-        super().__init__()
-        hidden = int(d_model * mlp_ratio)
-        self.fc1 = nn.Linear(d_model, hidden)
-        self.fc2 = nn.Linear(hidden, d_model)
-        self.drop = nn.Dropout(dropout)
-        self.act = nn.GELU()
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(self.drop(self.act(self.fc1(x))))
-
-
-class SelfAttnBlock(nn.Module):
-    """Transformer-ish block. Input: (B,T,D)"""
-    def __init__(self, d_model: int, n_heads: int = 4, mlp_ratio: float = 2.0, dropout: float = 0.0):
-        super().__init__()
-        self.ln1 = nn.LayerNorm(d_model)
-        self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
-        self.ln2 = nn.LayerNorm(d_model)
-        self.mlp = TokenMLPMixer(d_model, mlp_ratio=mlp_ratio, dropout=dropout)
-        self.drop = nn.Dropout(dropout)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.ln1(x)
-        a, _ = self.attn(h, h, h, need_weights=False)
-        x = x + self.drop(a)
-        x = x + self.drop(self.mlp(self.ln2(x)))
-        return x
-
-
-class AttentionPool(nn.Module):
-    """tokens: (B,T,D) -> (B,D)"""
-    def __init__(self, d_model: int):
-        super().__init__()
-        self.q = nn.Parameter(torch.randn(1, 1, d_model) / math.sqrt(d_model))
-        self.ln = nn.LayerNorm(d_model)
-
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        B, T, D = tokens.shape
-        q = self.q.expand(B, 1, D)
-        k = self.ln(tokens)
-        attn = torch.softmax((q * k).sum(-1, keepdim=True) / math.sqrt(D), dim=1)  # (B,T,1)
-        return (attn * tokens).sum(dim=1)
-
-
-# ======================================================================
-# Stable CT Koopman experts + MoE gate (SPEED UPDATED + AMP SAFE)
-# ======================================================================
-
-class StableCTKoopmanExpert(nn.Module):
-    """
-    Continuous-time stable dynamics:
-      A = S - diag(softplus(d)), S skew-symmetric
-      K = expm(A * dt)
-    """
-    def __init__(self, d: int):
-        super().__init__()
-        self.d = d
-        self.M = nn.Parameter(torch.randn(d, d) / math.sqrt(d))
-        self.diag_raw = nn.Parameter(torch.zeros(d))
-
-    def A(self) -> torch.Tensor:
-        S = self.M - self.M.T
-        damp = F.softplus(self.diag_raw)
-        return S - torch.diag(damp)
-
-    def K(self, dt: float = 1.0, out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
-        # matrix_exp is fragile in fp16 -> ALWAYS compute in fp32
-        if out_dtype is None:
-            out_dtype = self.M.dtype
-
-        with torch.cuda.amp.autocast(enabled=False):
-            A32 = self.A().float()
-            K32 = torch.matrix_exp(A32 * float(dt))
-
-        return K32.to(out_dtype)
-
-
-class MoEStableKoopman(nn.Module):
-    """
-    z_{t+1} = sum_i w_i(z0) * (z_t @ K_i^T)
-    """
-    def __init__(self, d: int, n_experts: int = 4, gate_hidden: int = 128, dropout: float = 0.0):
-        super().__init__()
-        self.d = d
-        self.n_experts = n_experts
-        self.experts = nn.ModuleList([StableCTKoopmanExpert(d) for _ in range(n_experts)])
-        self.gate = nn.Sequential(
-            nn.LayerNorm(d),
-            nn.Linear(d, gate_hidden),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(gate_hidden, n_experts),
-        )
-
-    def gate_weights(self, z0: torch.Tensor) -> torch.Tensor:
-        return torch.softmax(self.gate(z0), dim=-1)  # (B,M)
-
-    def precompute_Ks(self, dt: float = 1.0, out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
-        Ks = torch.stack([expi.K(dt=dt, out_dtype=out_dtype) for expi in self.experts], dim=0)  # (M,d,d)
-        return Ks
-
-    def one_step_from_KsT(self, z: torch.Tensor, w: torch.Tensor, KsT: torch.Tensor) -> torch.Tensor:
-        Z = torch.einsum("bd,mdk->bmk", z, KsT)  # (B,M,d)
-        return (w.unsqueeze(-1) * Z).sum(dim=1)
-
-    def rollout(self, z0: torch.Tensor, steps: int, dt: float = 1.0) -> torch.Tensor:
-        w = self.gate_weights(z0)  # (B,M)
-        KsT = self.precompute_Ks(dt=dt, out_dtype=z0.dtype).transpose(-1, -2)  # (M,d,d)
-        z = z0
-        zs = []
-        for _ in range(steps):
-            z = self.one_step_from_KsT(z, w, KsT)
-            zs.append(z)
-        return torch.stack(zs, dim=1)  # (B,H,d)
-
-
-# ======================================================================
-# OPTION A: BlockDiag (per group) MoE Koopman + Low-rank GLOBAL coupling
-# ======================================================================
-
-def default_groups(n_vars: int, n_groups: int) -> List[List[int]]:
-    """Contiguous, roughly-equal partition of variables into groups."""
-    n_groups = max(1, min(n_groups, n_vars))
-    base = n_vars // n_groups
-    rem = n_vars % n_groups
-    groups = []
-    start = 0
-    for g in range(n_groups):
-        size = base + (1 if g < rem else 0)
-        idx = list(range(start, start + size))
-        groups.append(idx)
-        start += size
-    return groups
-
-
-class BlockDiagMoEStableKoopmanLowRankGlobal(nn.Module):
-    """
-    z in R^{G*D}.
-
-    Step:
-      z_block_next = blockdiag(K_g)(z)
-      z_next = z_block_next + beta * ( z_block_next @ (UV^T)^T )
-    """
-    def __init__(
-        self,
-        d_per_group: int,
-        n_groups: int,
-        n_experts: int = 4,
-        gate_hidden: int = 128,
-        dropout: float = 0.0,
-        global_rank: int = 8,
-        global_scale: float = 0.05,
-    ):
-        super().__init__()
-        self.d = d_per_group
-        self.G = n_groups
-        self.Dtot = n_groups * d_per_group
-
-        self.blocks = nn.ModuleList([
-            MoEStableKoopman(d_per_group, n_experts=n_experts, gate_hidden=gate_hidden, dropout=dropout)
-            for _ in range(n_groups)
-        ])
-
-        r = max(1, int(global_rank))
-        self.global_rank = r
-        self.Ug = nn.Parameter(torch.randn(self.Dtot, r) / math.sqrt(self.Dtot))
-        self.Vg = nn.Parameter(torch.randn(self.Dtot, r) / math.sqrt(self.Dtot))
-
-        self.raw_beta = nn.Parameter(torch.zeros(()))
-        self.global_scale = float(global_scale)
-
-    def beta(self) -> torch.Tensor:
-        return self.global_scale * torch.tanh(self.raw_beta)
-
-    def _global_coupling(self, z: torch.Tensor) -> torch.Tensor:
-        return (z @ self.Vg) @ self.Ug.T
-
-    def rollout(self, z0: torch.Tensor, steps: int, dt: float = 1.0) -> torch.Tensor:
-        B, Dtot = z0.shape
-        assert Dtot == self.Dtot, f"Expected z0 dim {self.Dtot}, got {Dtot}"
-
-        z0g = z0.view(B, self.G, self.d)
-
-        # gate weights per group: (B,G,M)
-        w = torch.stack([self.blocks[g].gate_weights(z0g[:, g, :]) for g in range(self.G)], dim=1)
-
-        # precompute KsT for all groups: (G,M,d,d)
-        Ks = torch.stack([self.blocks[g].precompute_Ks(dt=dt, out_dtype=z0.dtype) for g in range(self.G)], dim=0)
-        KsT = Ks.transpose(-1, -2)
-
-        b = self.beta()
-
-        z = z0
-        zs = []
-        for _ in range(steps):
-            zg = z.view(B, self.G, self.d)  # (B,G,d)
-
-            Z = torch.einsum("bgd,gmdk->bgmk", zg, KsT)          # (B,G,M,d)
-            z_block_g = (w.unsqueeze(-1) * Z).sum(dim=2)         # (B,G,d)
-            z_block = z_block_g.reshape(B, self.Dtot)
-
-            z = z_block + b * self._global_coupling(z_block)
-            zs.append(z)
-
-        return torch.stack(zs, dim=1)
-
-    def global_stability_reg_loss(self, rho0: float = 0.2, n_power_iters: int = 6) -> torch.Tensor:
-        b = self.beta().detach()
-
-        v = torch.randn(self.Dtot, device=self.Ug.device, dtype=self.Ug.dtype)
-        v = v / (v.norm() + 1e-9)
-
-        def apply(x):
-            x = x.unsqueeze(0)
-            y = x + b * ((x @ self.Vg) @ self.Ug.T)
-            return y.squeeze(0)
-
-        for _ in range(n_power_iters):
-            v = apply(v)
-            v = v / (v.norm() + 1e-9)
-
-        norm_est = apply(v).norm()
-        excess = torch.clamp(norm_est - rho0, min=0.0)
-        return excess ** 2
-
-
-# ======================================================================
-# Forecaster output
-# ======================================================================
-
-@dataclass
-class ForecastOutput:
-    mu: torch.Tensor
-    log_sigma: torch.Tensor
-    z0: torch.Tensor
-    z_roll: torch.Tensor
-    x_recon: Optional[torch.Tensor] = None
-
-    # added for stable training NLL
-    mu_norm: Optional[torch.Tensor] = None
-    log_sigma_norm: Optional[torch.Tensor] = None
-
-
-# ======================================================================
-# eSIKAE Forecaster (Option A)  -- exported as `eSIKAE`
-# ======================================================================
-
-class eSIKAE(nn.Module):
-    """
-    Forecasting model (Option A):
-      - RevIN
-      - Patchify + flow encoder (per patch per channel)
-      - time_mix + var_mix
-      - pool per-channel -> aggregate per-group -> concat z0_full
-      - blockdiag(group MoE Koopman) + low-rank global coupling
-      - per-channel head with optional channel embedding
-    """
-    def __init__(
-        self,
-        n_vars: int,
-        context_len: int,
-        horizon: int,
-        patch_len: int = 16,
-        d_model: Optional[int] = None,
-        flow_hidden: int = 64,
-        flow_layers: int = 3,
-        flow_type: str = "RNVP",
-        even_odd: bool = False,
-        share_coup: bool = False,
-
-        time_mixer_layers: int = 2,
-        var_mixer_layers: int = 1,
-        n_heads: int = 4,
-        dropout: float = 0.0,
-
-        # --- Option A knobs ---
-        n_groups: Optional[int] = None,
-        groups: Optional[List[List[int]]] = None,
-        n_experts: int = 4,
-        global_rank: int = 8,
-        global_scale: float = 0.05,
-
-        dt: float = 1.0,
-        revin_affine: bool = True,
-        recon_weight: float = 0.0,
-
-        use_channel_emb: bool = True,
-
-        device: str = "cpu",
-    ):
-        super().__init__()
-        self.n_vars = int(n_vars)
-        self.context_len = int(context_len)
-        self.horizon = int(horizon)
-        self.patch_len = int(patch_len)
-        self.dt = float(dt)
-        self.recon_weight = float(recon_weight)
-        self.device = device
-        self.use_channel_emb = bool(use_channel_emb)
-
-        self.revin = RevIN(self.n_vars, affine=revin_affine).to(device)
-
-        self.d_model = int(d_model) if d_model is not None else int(patch_len)
-
-        self.use_lift = (self.d_model != self.patch_len)
-        if self.use_lift:
-            self.lift = nn.Linear(self.patch_len, self.d_model)
-            self.unlift = nn.Linear(self.d_model, self.patch_len)
-        else:
-            self.lift = nn.Identity()
-            self.unlift = nn.Identity()
-
-        base_dist = MultivariateNormal(torch.zeros(self.d_model), torch.eye(self.d_model))
-        Flow = stacked_NVP if flow_type.upper() == "RNVP" else stacked_NICE
-        self.flow = Flow(
-            d=self.d_model,
-            k=max(1, self.d_model // 2),
-            hidden=flow_hidden,
-            n=flow_layers,
-            base_dist=base_dist,
-            even_odd=even_odd,
-        ).to(device)
-
-        if share_coup:
-            attr = "coupling" if hasattr(self.flow, "coupling") else "bijectors"
-            blocks = getattr(self.flow, attr)
-            shared = blocks[0]
-            setattr(self.flow, attr, nn.ModuleList([shared] * flow_layers))
-
-        self.time_mix = nn.ModuleList([
-            SelfAttnBlock(self.d_model, n_heads=n_heads, dropout=dropout)
-            for _ in range(time_mixer_layers)
-        ])
-        self.var_mix = nn.ModuleList([
-            SelfAttnBlock(self.d_model, n_heads=n_heads, dropout=dropout)
-            for _ in range(var_mixer_layers)
-        ])
-
-        self.pool = AttentionPool(self.d_model)
-
-        # groups
-        if groups is not None:
-            self.groups = [list(map(int, g)) for g in groups]
-            self.n_groups = len(self.groups)
-        else:
-            if n_groups is None:
-                n_groups = min(8, max(1, int(round(math.sqrt(self.n_vars)))))
-            self.n_groups = int(n_groups)
-            self.groups = default_groups(self.n_vars, self.n_groups)
-
-        group_ids = torch.empty(self.n_vars, dtype=torch.long)
-        for gid, idxs in enumerate(self.groups):
-            for c in idxs:
-                if c < 0 or c >= self.n_vars:
-                    raise ValueError(f"Channel index {c} out of range [0,{self.n_vars-1}]")
-                group_ids[c] = gid
-        self.register_buffer("group_ids", group_ids, persistent=False)
-
-        self.dynamics = BlockDiagMoEStableKoopmanLowRankGlobal(
-            d_per_group=self.d_model,
-            n_groups=self.n_groups,
-            n_experts=n_experts,
-            gate_hidden=max(64, 2 * self.d_model),
-            dropout=dropout,
-            global_rank=global_rank,
-            global_scale=global_scale,
-        ).to(device)
-
-        if self.use_channel_emb:
-            self.channel_emb = nn.Embedding(self.n_vars, self.d_model)
-            nn.init.normal_(self.channel_emb.weight, std=0.02)
-        else:
-            self.channel_emb = None
-
-        self.head = nn.Sequential(
-            nn.LayerNorm(self.d_model),
-            nn.Linear(self.d_model, 2),
-        )
-
-    def _encode_tokens(self, x_ctx: torch.Tensor) -> Tuple[torch.Tensor, int]:
-        patches, pad_len = patchify_nonoverlap(x_ctx, self.patch_len, pad=True)  # (B,C,N,P)
-        B, C, N, P = patches.shape
-        v = patches.reshape(B * C * N, P)
-        v = self.lift(v)
-        z, _ = self.flow(v)
-        tokens = z.view(B, C * N, self.d_model)
-        return tokens, pad_len
-
-    def _decode_tokens_to_context(self, tokens: torch.Tensor, pad_len: int) -> torch.Tensor:
-        B, TN, D = tokens.shape
-        C = self.n_vars
-        N = TN // C
-        z = tokens.view(B * C * N, D)
-        v = self.flow.inverse(z)
-        v = self.unlift(v)
-        patches = v.view(B, C, N, self.patch_len)
-        return unpatchify_nonoverlap(patches, pad_len=pad_len)
-
-    def _mix_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
-        B, TN, D = tokens.shape
-        C = self.n_vars
-        N = TN // C
-        x = tokens.view(B, C, N, D)
-
-        xt = x.view(B * C, N, D)
-        for blk in self.time_mix:
-            xt = blk(xt)
-        x = xt.view(B, C, N, D)
-
-        xv = x.permute(0, 2, 1, 3).contiguous().view(B * N, C, D)
-        for blk in self.var_mix:
-            xv = blk(xv)
-        x = xv.view(B, N, C, D).permute(0, 2, 1, 3).contiguous()
-
-        return x.view(B, C * N, D)
-
-    def _pool_per_channel(self, tokens: torch.Tensor) -> torch.Tensor:
-        B, TN, D = tokens.shape
-        C = self.n_vars
-        N = TN // C
-        x = tokens.view(B, C, N, D)
-        x_flat = x.reshape(B * C, N, D)
-        z0_flat = self.pool(x_flat)
-        return z0_flat.view(B, C, D)
-
-    def _group_aggregate(self, z0_c: torch.Tensor) -> torch.Tensor:
-        z0_g = []
-        for idxs in self.groups:
-            zg = z0_c[:, idxs, :].mean(dim=1, keepdim=True)
-            z0_g.append(zg)
-        return torch.cat(z0_g, dim=1)
-
-    def forward(self, x_context: torch.Tensor, y_future: Optional[torch.Tensor] = None) -> ForecastOutput:
-        assert x_context.ndim == 3 and x_context.shape[-1] == self.n_vars
-        B, L, C = x_context.shape
-
-        x_norm = self.revin(x_context, mode="norm")
-
-        tokens, pad_len = self._encode_tokens(x_norm)
-        tokens = self._mix_tokens(tokens)
-
-        z0_c = self._pool_per_channel(tokens)
-        z0_g = self._group_aggregate(z0_c)
-        z0_full = z0_g.reshape(B, self.n_groups * self.d_model)
-
-        z_roll_full = self.dynamics.rollout(z0_full, steps=self.horizon, dt=self.dt)
-        z_roll_g = z_roll_full.view(B, self.horizon, self.n_groups, self.d_model)
-
-        z_roll_var = z_roll_g[:, :, self.group_ids, :]
-
-        if self.channel_emb is not None:
-            ch = torch.arange(self.n_vars, device=z_roll_var.device)
-            emb = self.channel_emb(ch).view(1, 1, self.n_vars, self.d_model)
-            z_roll_var = z_roll_var + emb
-
-        out = self.head(z_roll_var)              # (B,H,C,2)
-        mu_norm = out[..., 0]                    # (B,H,C)  <-- normalized+affine space
-        log_sigma_norm = out[..., 1].clamp(-10.0, 5.0)  # (B,H,C)
-
-        # output in original scale (for evaluation)
-        mu = self.revin(mu_norm, mode="denorm")
-
-        if self.revin._last_std is None:
-            raise RuntimeError("RevIN internal stats missing.")
-        std = self.revin._last_std  # fp32 (B,1,C)
-
-        # final log_sigma in original scale
-        log_sigma = (
-            log_sigma_norm.float()
-            + torch.log(std.squeeze(1).clamp_min(1e-6)).unsqueeze(1)
-        ).clamp(_LOGSIGMA_CLAMP[0], _LOGSIGMA_CLAMP[1]).to(mu.dtype)
-
-        x_recon = None
-        if self.recon_weight > 0.0:
-            x_rec_norm = self._decode_tokens_to_context(tokens, pad_len=pad_len)
-            x_recon = self.revin(x_rec_norm, mode="denorm")
-
-        return ForecastOutput(
-            mu=mu,
-            log_sigma=log_sigma,
-            z0=z0_full,
-            z_roll=z_roll_full,
-            x_recon=x_recon,
-            mu_norm=mu_norm,
-            log_sigma_norm=log_sigma_norm,
-        )
-
-    def loss(
-        self,
-        x_context: torch.Tensor,
-        y_future: torch.Tensor,
-        teacher_mu: Optional[torch.Tensor] = None,
-        teacher_log_sigma: Optional[torch.Tensor] = None,
-        distill_weight: float = 0.0,
-        global_stab_weight: float = 0.0,
-    ) -> Tuple[torch.Tensor, ForecastOutput]:
-
-        fo = self.forward(x_context)
-
-        # ------------------------------------------------------------------
-        # IMPORTANT FIX:
-        # Compute NLL in RevIN-normalized space (stable scale)
-        # ------------------------------------------------------------------
-        if fo.mu_norm is None or fo.log_sigma_norm is None:
-            raise RuntimeError("mu_norm/log_sigma_norm missing from forward().")
-
-        mean = self.revin._last_mean
-        std = self.revin._last_std
-        if mean is None or std is None:
-            raise RuntimeError("RevIN stats missing inside loss().")
-
-        std = std.clamp_min(_MIN_REVIN_STD)
-
-        # y_norm = RevIN(y_future) using the SAME mean/std from context
-        y_norm = (y_future.float() - mean) / std
-        y_norm = y_norm.to(fo.mu_norm.dtype)
-        if self.revin.affine:
-            y_norm = y_norm * self.revin.gamma + self.revin.beta
-
-        # NLL in normalized space (eps a bit larger to avoid tiny-sigma blowups)
-        nll = gaussian_nll(y_norm, fo.mu_norm, fo.log_sigma_norm, eps=_MIN_REVIN_STD)
-        total = nll
-
-        if self.recon_weight > 0.0 and fo.x_recon is not None:
-            total = total + self.recon_weight * F.l1_loss(fo.x_recon, x_context)
-
-        if distill_weight > 0.0 and teacher_mu is not None and teacher_log_sigma is not None:
-            total = total + distill_weight * gaussian_kl(
-                teacher_mu, teacher_log_sigma, fo.mu, fo.log_sigma
-            )
-
-        if global_stab_weight > 0.0:
-            total = total + global_stab_weight * self.dynamics.global_stability_reg_loss()
-
-        return total, fo
-
-    def configure_optimizers(self, lr: float = 1e-3, weight_decay: float = 1e-2):
-        return torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=weight_decay)
-
-
-# Backward/compat alias (if any code still imports this name)
-eSIKAEForecaster = eSIKAE
+# --------------------------------------------------------------------- #
+# Sanity check                                                          #
+# --------------------------------------------------------------------- #
+if __name__ == "__main__":
+    torch.manual_seed(0)
+    model = eSIKAE(
+        input_dim=8,
+        hidden_dim=32,
+        n_layers_encoder=2,
+        rank=4,
+        residual="scalar",
+        n_seasonal_pairs=2,  # 4 dims used as oscillators
+        use_latent_residual=True,
+    )
+    x = torch.randn(5, 8)
+    x_pred, z, z_next = model(x)
+    print("x_pred shape:", x_pred.shape)
+    # Note: decode() now uses latent residual head (initially zero)
+    recon = model.decode(model.encode(x))
+    print("initial recon MAE:", (x - recon).abs().mean().item())
+    if model.spectral_radius() is not None:
+        print("spectral radius (mean α):", model.spectral_radius())
+    print("seasonal_reg_loss:", model.seasonal_reg_loss().item())
+    print("stability_reg_loss:", model.stability_reg_loss().item())
+    # simple orthogonality loss sanity check
+    ortho_loss = model.latent_residual_orthogonal_loss(z)
+    print("latent_residual_orthogonal_loss:", ortho_loss.item())
