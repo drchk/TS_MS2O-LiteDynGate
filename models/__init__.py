@@ -11,8 +11,9 @@ from .ms2o_lite_dyngate import MS2O_LiteDynGate
 # Old model (legacy)
 from .esikai import eSIKAE
 
-# New model (core version)
-from .esikae_core import eSIKAE_Core
+# New model file is named esikae_core.py, but its class is named eSIKAE
+# We alias it as eSIKAE_Core so you can import both cleanly.
+from .esikae_core import eSIKAE as eSIKAE_Core
 
 # Wrapper / dependence-aware model
 from .esikai_corrflow import eSIKAE_CorrFlowTSF
