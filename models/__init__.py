@@ -5,6 +5,8 @@ init_path = os.path.join(models_dir, "__init__.py")
 
 init_code = textwrap.dedent("""
 # models package
+# Re-export main model classes for convenience.
+# Keep this file PURE PYTHON.
 
 from .ms2o_lite_dyngate import MS2O_LiteDynGate
 
@@ -13,6 +15,9 @@ from .esikai import eSIKAE
 
 # Core eSIKAE (file: esikae_core.py, class: eSIKAE) -> alias to avoid name clash
 from .esikae_core import eSIKAE as eSIKAE_Core
+
+# NEW: eSIKAE_XT5Fast (file: esikae_xt5_fast.py, class: eSIKAE_XT5Fast)
+from .esikae_xt5_fast import eSIKAE_XT5Fast
 
 # Dependence-aware wrapper
 from .esikai_corrflow import eSIKAE_CorrFlowTSF
@@ -24,6 +29,7 @@ __all__ = [
     "MS2O_LiteDynGate",
     "eSIKAE",
     "eSIKAE_Core",
+    "eSIKAE_XT5Fast",
     "eSIKAE_CorrFlowTSF",
     "STR_AKAI",
     "STR_AKAI_RFF",
