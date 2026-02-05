@@ -85,7 +85,9 @@ def hsic_rbf(x: torch.Tensor, y: torch.Tensor, eps: float = 1e-6) -> torch.Tenso
     K = _rbf_gram(x, sx)
     L = _rbf_gram(y, sy)
 
-    H = torch.eye(N, device=x.device, dtype=x.dtype) - (1.0 / N) * torch.ones(N, N, device=x.device, dtype=x.dtype)
+    H = torch.eye(N, device=x.device, dtype=x.dtype) - (1.0 / N) * torch.ones(
+        N, N, device=x.device, dtype=x.dtype
+    )
     Kc = H @ K @ H
     Lc = H @ L @ H
 
@@ -130,7 +132,15 @@ class CondR_NVP(nn.Module):
     Affine coupling layer with conditioning:
       x2 <- x2 * exp(s(x1,cond)) + t(x1,cond)
     """
-    def __init__(self, d: int, k: int, hidden: int, cond_dim: int, s_clamp: float = 2.0, even_odd: bool = False):
+    def __init__(
+        self,
+        d: int,
+        k: int,
+        hidden: int,
+        cond_dim: int,
+        s_clamp: float = 2.0,
+        even_odd: bool = False
+    ):
         super().__init__()
         self.d, self.k = d, k
         self.cond_dim = cond_dim
@@ -192,28 +202,35 @@ class CondR_NVP(nn.Module):
 
 
 class StackedCondNVP(nn.Module):
+    """
+    FIX for odd channel counts:
+    Using flip swaps x1/x2, but when d is odd, x1 and x2 have different sizes.
+    That breaks the Linear(k+cond_dim,...) assumption and causes the (84 vs 83) error.
+
+    Solution: alternate k per layer (floor/ceil) and keep flip=False always.
+    """
     def __init__(self, d: int, hidden: int, n_layers: int, cond_dim: int, s_clamp: float = 2.0):
         super().__init__()
-        k = d // 2
+        k0 = d // 2
+        k1 = d - k0  # ceil(d/2) when d is odd
         self.layers = nn.ModuleList([
-            CondR_NVP(d=d, k=k, hidden=hidden, cond_dim=cond_dim, s_clamp=s_clamp)
-            for _ in range(n_layers)
+            CondR_NVP(d=d, k=(k0 if (i % 2 == 0) else k1), hidden=hidden, cond_dim=cond_dim, s_clamp=s_clamp)
+            for i in range(n_layers)
         ])
-        self.flips = [bool(i % 2) for i in range(n_layers)]
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         logdet = x.new_zeros(x.shape[0])
         z = x
-        for layer, f in zip(self.layers, self.flips):
-            z, ld = layer(z, cond=cond, flip=f)
+        for layer in self.layers:
+            z, ld = layer(z, cond=cond, flip=False)
             logdet = logdet + ld
         return z, logdet
 
     def inverse(self, z: torch.Tensor, cond: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         logdet = z.new_zeros(z.shape[0])
         x = z
-        for layer, f in zip(reversed(self.layers), reversed(self.flips)):
-            x, ld = layer.inverse(x, cond=cond, flip=f)
+        for layer in reversed(self.layers):
+            x, ld = layer.inverse(x, cond=cond, flip=False)
             logdet = logdet + ld
         return x, logdet
 
