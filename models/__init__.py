@@ -8,8 +8,9 @@ init_code = textwrap.dedent("""
 
 from .ms2o_lite_dyngate import MS2O_LiteDynGate
 from .esikai import eSIKAE
+from .esikai_corrflow import eSIKAE_CorrFlowTSF
 
-__all__ = ["MS2O_LiteDynGate", "eSIKAE"]
+__all__ = ["MS2O_LiteDynGate", "eSIKAE", "eSIKAE_CorrFlowTSF"]
 """).lstrip()
 
 with open(init_path, "w", encoding="utf-8") as f:
