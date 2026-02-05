@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # import your existing core
-from esikai import eSIKAE
+from .esikai import eSIKAE
 
 
 # ----------------------------
