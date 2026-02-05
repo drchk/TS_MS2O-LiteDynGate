@@ -1,22 +1,19 @@
-import os
+import os, textwrap
 
-repo_root = "/content/TS_MS2O-LiteDynGate"
-models_dir = os.path.join(repo_root, "models")
-os.makedirs(models_dir, exist_ok=True)
-
+models_dir = "/content/TS_MS2O-LiteDynGate/models"
 init_path = os.path.join(models_dir, "__init__.py")
 
-init_text = """\
+init_code = textwrap.dedent("""
 # models package
 
-from .ms2o_lite_dyngate import MS2O_LiteDynGate, build_ms2o_lite_dyngate
+from .ms2o_lite_dyngate import MS2O_LiteDynGate
 from .esikai import eSIKAE
 
-__all__ = ["MS2O_LiteDynGate", "build_ms2o_lite_dyngate", "eSIKAE"]
-"""
+__all__ = ["MS2O_LiteDynGate", "eSIKAE"]
+""").lstrip()
 
 with open(init_path, "w", encoding="utf-8") as f:
-    f.write(init_text)
+    f.write(init_code)
 
 print("Wrote:", init_path)
-print("models/ contents:", sorted(os.listdir(models_dir)))
+print(open(init_path, "r", encoding="utf-8").read())
