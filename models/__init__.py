@@ -14,7 +14,7 @@ from .ms2o_lite_dyngate import MS2O_LiteDynGate
 from .esikai import eSIKAE
 
 # Core eSIKAE (file: esikae_core.py, class: eSIKAE) -> alias to avoid name clash
-from .esikae_core import eSIKAE as eSIKAE_Core
+from AIKAE.models.S3K_RFF_MLP import S3K_RFF_MLP
 
 # NEW: eSIKAE_XT5Fast (file: esikae_xt5_fast.py, class: eSIKAE_XT5Fast)
 from .esikae_xt5_fast import eSIKAE_XT5Fast
