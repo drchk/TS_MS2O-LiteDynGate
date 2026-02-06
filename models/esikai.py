@@ -1,23 +1,15 @@
 # esikai.py --------------------------------------------------------------
 # Extended Slim Invertible Koopman Auto-Encoder (eSIKAE)
 # ----------------------------------------------------------------------
+# Updates (speed, no logic change):
+#   ✅ LowRankK.forward uses low-rank multiply: (z @ V) @ U.T (no d×d K)
+#   ✅ ResidualLowRankK.inverse state-gate path is fully batched (no Python loops)
+#   ✅ ResidualSeasonalK.inverse state-gate path is fully batched (no Python loops)
+#   ✅ sample_decode uses correct MultivariateNormal.sample((B,)) shape
 #
-#   1. Adaptive Residual Gate (low-cost non-stationarity)
-#        • mode="scalar" – 1 learnable logit parameter (as in SIKAE+)
-#        • mode="state"  – α(z_t)=σ(wᵀ z_t + b) adds d+1 params
-#   2. Closed-form α update (optional faster training for scalar gate)
-#   3. Uncertainty-aware decoding via latent sampling
-#   4. Spectral diagnostics helpers (radius, eigenvalues)
-#   5. Optional seasonal Koopman subspace with learned frequencies
-#      and radial regularisation (eigenvalues nudged to |λ|≈1)
-#   6. Stability-aware regularisation via approximate spectral radius
-#      of (1-α)I + αK when gate_mode="scalar"
-#   7. Efficient inverse of residual maps using Woodbury + 2×2 blocks
-#      (O(d·r²) instead of O(d³))
-#   8. Hybrid latent residual head over Koopman trajectory
-#      (ẑ = z + r(z) before decoding)
-#   9. NEW: Orthogonality regulariser between r(z) and Kz
-#      (residual learns only Koopman-orthogonal corrections)
+# Also:
+#   ✅ NICE and RealNVP (stacked_NICE / stacked_NVP) are included inline
+#      so you don't need to import from AIKAE.models.*
 # ----------------------------------------------------------------------
 
 from __future__ import annotations
@@ -25,16 +17,14 @@ from __future__ import annotations
 import math
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.distributions.multivariate_normal import MultivariateNormal
 
 
-# ======================================================================
-# Inline AIKAE flows (so you DON'T need: AIKAE.models.NICE / RealNVP)
-# ======================================================================
-
+# ===================================================================== #
+# Inline NICE                                                          #
+# ===================================================================== #
 class NICE(nn.Module):
-    def __init__(self, d, k, hidden, base_dist, even_odd=False):
+    def __init__(self, d, k, hidden, base_dist, even_odd: bool = False):
         super().__init__()
         self.d, self.k = d, k
         self.net = nn.Sequential(
@@ -45,7 +35,7 @@ class NICE(nn.Module):
         self.base_dist = base_dist
         self.even_odd = even_odd
 
-    def forward(self, x, flip=False):
+    def forward(self, x, flip: bool = False):
         if not self.even_odd:
             x1, x2 = x[:, : x.shape[1] // 2], x[:, x.shape[1] // 2 :]
         else:
@@ -60,9 +50,10 @@ class NICE(nn.Module):
             z2, z1 = z1, z2
 
         z_hat = torch.cat([z1, z2], dim=-1)
-        return z_hat, 1  # NOTE: original code returns constant 1
+        return z_hat, 1  # logdet = 0 for additive coupling
 
-    def inverse(self, z, flip=False):
+    def inverse(self, z, flip: bool = False):
+        # NOTE: for even_odd=True we still split by half here, matching your provided code
         z1, z2 = z[:, : z.shape[1] // 2], z[:, z.shape[1] // 2 :]
 
         if flip:
@@ -77,27 +68,17 @@ class NICE(nn.Module):
         if not self.even_odd:
             return torch.cat([x1, x2], -1)
         else:
-            temp1 = torch.zeros_like(torch.cat([x1, x2], -1))
-            temp2 = torch.zeros_like(torch.cat([x1, x2], -1))
-            temp1[:, ::2] = x1
-            temp2[:, 1::2] = x2
-            return temp1 + temp2
+            out = torch.zeros_like(torch.cat([x1, x2], -1))
+            out[:, ::2] = x1
+            out[:, 1::2] = x2
+            return out
 
 
 class stacked_NICE(nn.Module):
-    def __init__(self, d, k, hidden, n, base_dist, even_odd=False):
+    def __init__(self, d, k, hidden, n, base_dist, even_odd: bool = False):
         super().__init__()
         self.bijectors = nn.ModuleList(
-            [
-                NICE(
-                    d,
-                    k + ((i % 2) * (d % 2)),
-                    hidden=hidden,
-                    base_dist=base_dist,
-                    even_odd=even_odd,
-                )
-                for i in range(n)
-            ]
+            [NICE(d, k + ((i % 2) * (d % 2)), hidden=hidden, base_dist=base_dist, even_odd=even_odd) for i in range(n)]
         )
         self.flips = [True if i % 2 else False for i in range(n)]
         self.base_dist = base_dist
@@ -113,13 +94,15 @@ class stacked_NICE(nn.Module):
         return z
 
 
+# ===================================================================== #
+# Inline RealNVP                                                       #
+# ===================================================================== #
 class R_NVP(nn.Module):
-    def __init__(self, d, k, hidden, base_dist, even_odd=False):
+    def __init__(self, d, k, hidden, base_dist, even_odd: bool = False):
         super().__init__()
         self.d, self.k = d, k
         self.base_dist = base_dist
         self.even_odd = even_odd
-
         self.sig_net = nn.Sequential(
             nn.Linear(k, hidden),
             nn.LeakyReLU(),
@@ -131,7 +114,7 @@ class R_NVP(nn.Module):
             nn.Linear(hidden, d - k),
         )
 
-    def forward(self, x, flip=False):
+    def forward(self, x, flip: bool = False):
         if not self.even_odd:
             x1, x2 = x[:, : x.shape[1] // 2], x[:, x.shape[1] // 2 :]
         else:
@@ -151,7 +134,8 @@ class R_NVP(nn.Module):
         log_jacob = sig.sum(-1)
         return z_hat, log_jacob
 
-    def inverse(self, Z, flip=False):
+    def inverse(self, Z, flip: bool = False):
+        # NOTE: for even_odd=True we still split by half here, matching your provided code
         z1, z2 = Z[:, : Z.shape[1] // 2], Z[:, Z.shape[1] // 2 :]
 
         if flip:
@@ -166,49 +150,30 @@ class R_NVP(nn.Module):
         if not self.even_odd:
             return torch.cat([x1, x2], -1)
         else:
-            temp1 = torch.zeros_like(torch.cat([x1, x2], -1))
-            temp2 = torch.zeros_like(torch.cat([x1, x2], -1))
-            temp1[:, ::2] = x1
-            temp2[:, 1::2] = x2
-            return temp1 + temp2
+            out = torch.zeros_like(torch.cat([x1, x2], -1))
+            out[:, ::2] = x1
+            out[:, 1::2] = x2
+            return out
 
 
 class stacked_NVP(nn.Module):
-    """
-    IMPORTANT FIX:
-    Your pasted version had a bug: `x, lj = bijector(x, flip=self.flips[f])`
-    but `f` is already a boolean, and indexing self.flips[f] is wrong.
-
-    Correct is: `x, lj = bijector(x, flip=f)`
-    and similarly in inverse.
-    """
-    def __init__(self, d, k, hidden, n, base_dist, even_odd=False):
+    def __init__(self, d, k, hidden, n, base_dist, even_odd: bool = False):
         super().__init__()
         self.bijectors = nn.ModuleList(
-            [
-                R_NVP(
-                    d,
-                    k + ((i % 2) * (d % 2)),
-                    hidden=hidden,
-                    base_dist=base_dist,
-                    even_odd=even_odd,
-                )
-                for i in range(n)
-            ]
+            [R_NVP(d, k + ((i % 2) * (d % 2)), hidden=hidden, base_dist=base_dist, even_odd=even_odd) for i in range(n)]
         )
         self.flips = [True if i % 2 else False for i in range(n)]
-        self.base_dist = base_dist
 
     def forward(self, x):
         log_jacobs = []
         for bijector, f in zip(self.bijectors, self.flips):
-            x, lj = bijector(x, flip=f)
+            x, lj = bijector(x, flip=f)  # ✅ fixed bug from provided snippet
             log_jacobs.append(lj)
         return x, sum(log_jacobs)
 
     def inverse(self, z):
         for bijector, f in zip(reversed(self.bijectors), reversed(self.flips)):
-            z = bijector.inverse(z, flip=f)
+            z = bijector.inverse(z, flip=f)  # ✅ fixed bug from provided snippet
         return z
 
 
@@ -232,20 +197,15 @@ class LowRankK(nn.Module):
                 self.V.copy_(q)
 
     def mat(self, detach: bool = True) -> torch.Tensor:
-        """Return the full K = U Vᵀ matrix."""
+        """Return the full K = U Vᵀ matrix (diagnostics only)."""
         M = self.U @ self.V.T
         return M.detach() if detach else M
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """
-        Apply K to batch z in R^{B x d}.
-        With row-vectors, z_next = z Kᵀ, so we use self.mat().T here.
-        """
-        K = self.mat(detach=False)  # (d, d)
-        return z @ K.T
+        # z_next = z K^T, K=U V^T => K^T = V U^T => z_next = (z V) U^T
+        return (z @ self.V) @ self.U.T
 
     def inverse(self, z: torch.Tensor) -> torch.Tensor:
-        """Pseudo-inverse: z_prev ≈ z · K^{-T} using pinv(K)."""
         K = self.mat(detach=False)
         K_inv = torch.linalg.pinv(K)
         return z @ K_inv.T
@@ -255,14 +215,6 @@ class LowRankK(nn.Module):
 # Seasonal + low-rank Koopman: explicit 2D oscillators                  #
 # --------------------------------------------------------------------- #
 class SeasonalLowRankK(nn.Module):
-    r"""
-    Koopman operator with:
-      • First 2 * n_seasonal_pairs dims = 2D oscillators
-            z_{t+1}^{(i)} = ρ_i R(ω_i) z_t^{(i)}
-        where R(ω_i) is a rotation, ρ_i = exp(log_radial_i).
-      • Remaining dims updated by a low-rank operator (optional).
-    """
-
     def __init__(
         self,
         d: int,
@@ -300,8 +252,8 @@ class SeasonalLowRankK(nn.Module):
         for i in range(p):
             c = cos[i]
             s = sin[i]
-            rho = radial[i]
-            block = rho * torch.tensor([[c, -s], [s, c]], device=device)
+            ρ = radial[i]
+            block = ρ * torch.tensor([[c, -s], [s, c]], device=device)
             K[2 * i : 2 * i + 2, 2 * i : 2 * i + 2] = block
 
         if self.lowrank is not None:
@@ -345,10 +297,10 @@ class SeasonalLowRankK(nn.Module):
         return (self.log_radial ** 2).mean()
 
     def seasonal_eigenvalues(self) -> torch.Tensor:
-        rho = torch.exp(self.log_radial)
-        omega = self.omega
-        eigs_pos = rho * torch.exp(1j * omega)
-        eigs_neg = rho * torch.exp(-1j * omega)
+        ρ = torch.exp(self.log_radial)
+        ω = self.omega
+        eigs_pos = ρ * torch.exp(1j * ω)
+        eigs_neg = ρ * torch.exp(-1j * ω)
         return torch.stack([eigs_pos, eigs_neg], dim=-1).reshape(-1)
 
 
@@ -356,8 +308,6 @@ class SeasonalLowRankK(nn.Module):
 # Adaptive residual gate α                                             #
 # --------------------------------------------------------------------- #
 class AlphaGate(nn.Module):
-    """Adaptive blend coefficient α ∈ (0, 1)."""
-
     def __init__(self, d: int, mode: str = "scalar"):
         super().__init__()
         mode = mode.lower()
@@ -365,18 +315,18 @@ class AlphaGate(nn.Module):
             raise ValueError("mode must be 'scalar' or 'state'")
         self.mode = mode
         if mode == "scalar":
-            self.logit_alpha = nn.Parameter(torch.zeros(()))  # α≈0.5
+            self.logit_alpha = nn.Parameter(torch.zeros(()))
         else:
             self.w = nn.Parameter(torch.randn(d) / math.sqrt(d))
             self.b = nn.Parameter(torch.zeros(()))
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         if self.mode == "scalar":
-            alpha = torch.sigmoid(self.logit_alpha)
-            return alpha.expand(z.shape[0], 1)
+            α = torch.sigmoid(self.logit_alpha)
+            return α.expand(z.shape[0], 1)
         else:
-            alpha = torch.sigmoid(z @ self.w + self.b)
-            return alpha.unsqueeze(-1)
+            α = torch.sigmoid(z @ self.w + self.b)
+            return α.unsqueeze(-1)
 
     def scalar(self) -> float:
         if self.mode != "scalar":
@@ -388,8 +338,6 @@ class AlphaGate(nn.Module):
 # Residual-gated Low-rank Koopman operator                              #
 # --------------------------------------------------------------------- #
 class ResidualLowRankK(nn.Module):
-    """z_{t+1} = (1-α)·z_t + α·Kz_t with α from AlphaGate."""
-
     def __init__(
         self,
         d: int,
@@ -402,48 +350,26 @@ class ResidualLowRankK(nn.Module):
         self.gate = AlphaGate(d, mode=gate_mode)
         self.d = d
 
-    def _blend_matrix(self, alpha: torch.Tensor) -> torch.Tensor:
+    def _blend_matrix(self, α: torch.Tensor) -> torch.Tensor:
         K = self.core.mat(detach=False)
-        return (1 - alpha) * torch.eye(self.d, device=K.device) + alpha * K
+        return (1 - α) * torch.eye(self.d, device=K.device) + α * K
 
     def spectral_radius(self) -> float:
         if self.gate.mode != "scalar":
             raise RuntimeError("spectral_radius only in scalar mode")
-        alpha = torch.sigmoid(self.gate.logit_alpha).detach()
-        M = self._blend_matrix(alpha)
+        α = torch.sigmoid(self.gate.logit_alpha).detach()
+        M = self._blend_matrix(α)
         eigvals = torch.linalg.eigvals(M)
         return eigvals.abs().max().item()
 
-    def _woodbury_inverse_mul_single(self, y: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
-        U = self.core.U
-        V = self.core.V
-        d, r = U.shape
-
-        Y = y.unsqueeze(1) if y.ndim == 1 else y
-
-        one_minus_alpha = 1.0 - alpha
-        one_minus_alpha = torch.clamp(one_minus_alpha, min=1e-6)
-        Dinv = 1.0 / one_minus_alpha
-
-        U_tilde = alpha * U
-
-        DinvY = Dinv * Y
-        DinvU = Dinv * U_tilde
-
-        Gram = torch.eye(r, device=Y.device, dtype=Y.dtype) + V.T @ DinvU
-        RHS = V.T @ DinvY
-
-        Z = torch.linalg.solve(Gram, RHS)
-        term = DinvU @ Z
-        X = DinvY - term
-
-        return X.squeeze(1) if y.ndim == 1 else X
-
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        alpha = self.gate(z)
-        return (1 - alpha) * z + alpha * self.core(z)
+        α = self.gate(z)
+        return (1 - α) * z + α * self.core(z)
 
     def inverse(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Invert residual map using Woodbury.
+        """
         B, d = z.shape
         assert d == self.d
 
@@ -452,12 +378,11 @@ class ResidualLowRankK(nn.Module):
 
             U = self.core.U
             V = self.core.V
-            d, r = U.shape
+            _, r = U.shape
 
             Y = z.transpose(0, 1)  # (d,B)
 
-            one_minus_alpha = 1.0 - alpha
-            one_minus_alpha = torch.clamp(one_minus_alpha, min=1e-6)
+            one_minus_alpha = (1.0 - alpha).clamp(min=1e-6)
             Dinv = 1.0 / one_minus_alpha
 
             U_tilde = alpha * U
@@ -474,12 +399,28 @@ class ResidualLowRankK(nn.Module):
 
             return X.transpose(0, 1)
 
-        else:
-            alphas = self.gate(z).squeeze(-1)
-            xs = []
-            for i in range(B):
-                xs.append(self._woodbury_inverse_mul_single(z[i], alphas[i]).unsqueeze(0))
-            return torch.cat(xs, dim=0)
+        # ✅ state gate: batched Woodbury (no python loop)
+        alphas = self.gate(z).squeeze(-1)  # (B,)
+        U = self.core.U                   # (d,r)
+        V = self.core.V                   # (d,r)
+        r = U.shape[1]
+
+        one_minus = (1.0 - alphas).clamp(min=1e-6)     # (B,)
+        s = (alphas / one_minus).view(B, 1, 1)         # (B,1,1)
+
+        DinvY_b = (z / one_minus.view(B, 1)).unsqueeze(-1)  # (B,d,1)
+        DinvU_b = s * U.unsqueeze(0)                        # (B,d,r)
+
+        Vt = V.T.unsqueeze(0)  # (1,r,d)
+
+        Gram = torch.eye(r, device=z.device, dtype=z.dtype).unsqueeze(0) + (Vt @ DinvU_b)  # (B,r,r)
+        RHS = Vt @ DinvY_b  # (B,r,1)
+
+        Z = torch.linalg.solve(Gram, RHS)            # (B,r,1)
+        term = (DinvU_b @ Z).squeeze(-1)             # (B,d)
+        X = (DinvY_b.squeeze(-1) - term)             # (B,d)
+
+        return X
 
     @torch.no_grad()
     def closed_form_alpha(self, z: torch.Tensor, z_target: torch.Tensor) -> float:
@@ -490,23 +431,23 @@ class ResidualLowRankK(nn.Module):
         denom = ((z - Kz) ** 2).sum() + 1e-9
         return (num / denom).clamp(0.0, 1.0).item()
 
-    def update_alpha(self, alpha_star: float, lr: float = 1e-2):
+    def update_alpha(self, α_star: float, lr: float = 1e-2):
         if self.gate.mode != "scalar":
             return
-        alpha_current = torch.sigmoid(self.gate.logit_alpha).item()
-        alpha_new = (1 - lr) * alpha_current + lr * alpha_star
-        self.gate.logit_alpha.data.copy_(torch.logit(torch.tensor(alpha_new)))
+        α_current = torch.sigmoid(self.gate.logit_alpha).item()
+        α_new = (1 - lr) * α_current + lr * α_star
+        self.gate.logit_alpha.data.copy_(torch.logit(torch.tensor(α_new)))
 
     def stability_reg_loss(self, rho0: float = 1.0, n_power_iters: int = 5) -> torch.Tensor:
         if self.gate.mode != "scalar":
             device = self.core.U.device
             return torch.tensor(0.0, device=device)
 
-        alpha = torch.sigmoid(self.gate.logit_alpha)
+        α = torch.sigmoid(self.gate.logit_alpha)
         K = self.core.mat(detach=False)
         d = K.shape[0]
         I = torch.eye(d, device=K.device, dtype=K.dtype)
-        M = (1.0 - alpha) * I + alpha * K
+        M = (1.0 - α) * I + α * K
 
         v = torch.randn(d, device=M.device, dtype=M.dtype)
         v = v / (v.norm() + 1e-9)
@@ -514,7 +455,8 @@ class ResidualLowRankK(nn.Module):
             v = M.T @ (M @ v)
             v = v / (v.norm() + 1e-9)
 
-        r = (M @ v).norm()
+        Mv = M @ v
+        r = Mv.norm()
         excess = torch.clamp(r - rho0, min=0.0)
         return excess ** 2
 
@@ -536,100 +478,27 @@ class ResidualSeasonalK(nn.Module):
         self.gate = AlphaGate(d, mode=gate_mode)
         self.d = d
 
-    def _blend_matrix(self, alpha: torch.Tensor) -> torch.Tensor:
+    def _blend_matrix(self, α: torch.Tensor) -> torch.Tensor:
         K = self.core.mat(detach=False)
-        return (1 - alpha) * torch.eye(self.d, device=K.device) + alpha * K
+        return (1 - α) * torch.eye(self.d, device=K.device) + α * K
 
     def spectral_radius(self) -> float:
         if self.gate.mode != "scalar":
             raise RuntimeError("spectral_radius only in scalar mode")
-        alpha = torch.sigmoid(self.gate.logit_alpha).detach()
-        M = self._blend_matrix(alpha)
+        α = torch.sigmoid(self.gate.logit_alpha).detach()
+        M = self._blend_matrix(α)
         eigvals = torch.linalg.eigvals(M)
         return eigvals.abs().max().item()
 
-    def _invert_seasonal_block_scalar(self, z_season: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
-        B, two_p = z_season.shape
-        p = self.core.n_seasonal_pairs
-        assert two_p == 2 * p
-
-        z_season = z_season.view(B, p, 2)
-
-        cos = torch.cos(self.core.omega)
-        sin = torch.sin(self.core.omega)
-        radial = torch.exp(self.core.log_radial)
-
-        alpha = alpha.to(z_season.device)
-        a = (1.0 - alpha) + alpha * radial * cos
-        kappa = alpha * radial * sin
-
-        a = a.view(1, p)
-        kappa = kappa.view(1, p)
-        det = a * a + kappa * kappa + 1e-9
-
-        y1 = z_season[..., 0]
-        y2 = z_season[..., 1]
-
-        x1 = (a * y1 + kappa * y2) / det
-        x2 = (-kappa * y1 + a * y2) / det
-
-        return torch.stack([x1, x2], dim=-1).view(B, 2 * p)
-
-    def _invert_seasonal_block_single(self, y_season: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
-        two_p = y_season.shape[0]
-        p = self.core.n_seasonal_pairs
-        assert two_p == 2 * p
-
-        cos = torch.cos(self.core.omega)
-        sin = torch.sin(self.core.omega)
-        radial = torch.exp(self.core.log_radial)
-
-        alpha = alpha.to(y_season.device)
-        a = (1.0 - alpha) + alpha * radial * cos
-        kappa = alpha * radial * sin
-        det = a * a + kappa * kappa + 1e-9
-
-        y_season = y_season.view(p, 2)
-        y1 = y_season[:, 0]
-        y2 = y_season[:, 1]
-
-        x1 = (a * y1 + kappa * y2) / det
-        x2 = (-kappa * y1 + a * y2) / det
-
-        return torch.stack([x1, x2], dim=-1).view(2 * p)
-
-    def _woodbury_inverse_tail_single(self, y_rest: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
-        lowrank = self.core.lowrank
-        U = lowrank.U
-        V = lowrank.V
-        m, r = U.shape
-
-        Y = y_rest.unsqueeze(1) if y_rest.ndim == 1 else y_rest
-
-        alpha = alpha.to(Y.device)
-        one_minus_alpha = 1.0 - alpha
-        one_minus_alpha = torch.clamp(one_minus_alpha, min=1e-6)
-        Dinv = 1.0 / one_minus_alpha
-
-        U_tilde = alpha * U
-
-        DinvY = Dinv * Y
-        DinvU = Dinv * U_tilde
-
-        Gram = torch.eye(r, device=Y.device, dtype=Y.dtype) + V.T @ DinvU
-        RHS = V.T @ DinvY
-
-        Z = torch.linalg.solve(Gram, RHS)
-        term = DinvU @ Z
-        X = DinvY - term
-
-        return X.squeeze(1) if y_rest.ndim == 1 else X
-
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        alpha = self.gate(z)
-        return (1 - alpha) * z + alpha * self.core(z)
+        α = self.gate(z)
+        return (1 - α) * z + α * self.core(z)
 
     def inverse(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Invert residual seasonal map using block structure.
+        Batched for state gate (no Python loops).
+        """
         B, d = z.shape
         assert d == self.d
         p = self.core.n_seasonal_pairs
@@ -642,23 +511,40 @@ class ResidualSeasonalK(nn.Module):
             z_season = z[:, :two_p] if p > 0 else None
             z_rest = z[:, two_p:] if m > 0 else None
 
-            x_season = self._invert_seasonal_block_scalar(z_season, alpha) if p > 0 else None
+            if p > 0:
+                # same as earlier scalar helper logic, inlined
+                z_season_v = z_season.view(B, p, 2)
+                cos = torch.cos(self.core.omega)
+                sin = torch.sin(self.core.omega)
+                radial = torch.exp(self.core.log_radial)
+
+                a = (1.0 - alpha) + alpha * radial * cos
+                kappa = alpha * radial * sin
+
+                a = a.view(1, p)
+                kappa = kappa.view(1, p)
+                det = a * a + kappa * kappa + 1e-9
+
+                y1 = z_season_v[..., 0]
+                y2 = z_season_v[..., 1]
+
+                x1 = (a * y1 + kappa * y2) / det
+                x2 = (-kappa * y1 + a * y2) / det
+                x_season = torch.stack([x1, x2], dim=-1).view(B, two_p)
+            else:
+                x_season = None
 
             if m > 0 and self.core.lowrank is not None:
                 lowrank = self.core.lowrank
                 U = lowrank.U
                 V = lowrank.V
-                m, r = U.shape
+                _, r = U.shape
 
                 Y = z_rest.transpose(0, 1)  # (m,B)
-
-                alpha = alpha.to(Y.device)
-                one_minus_alpha = 1.0 - alpha
-                one_minus_alpha = torch.clamp(one_minus_alpha, min=1e-6)
+                one_minus_alpha = (1.0 - alpha).clamp(min=1e-6)
                 Dinv = 1.0 / one_minus_alpha
 
                 U_tilde = alpha * U
-
                 DinvY = Dinv * Y
                 DinvU = Dinv * U_tilde
 
@@ -668,8 +554,7 @@ class ResidualSeasonalK(nn.Module):
                 Z = torch.linalg.solve(Gram, RHS)
                 term = DinvU @ Z
                 X_tail = DinvY - term
-
-                x_rest = X_tail.transpose(0, 1)
+                x_rest = X_tail.transpose(0, 1)  # (B,m)
             else:
                 x_rest = None
 
@@ -680,26 +565,59 @@ class ResidualSeasonalK(nn.Module):
             else:
                 return x_rest
 
+        # ✅ state gate: fully batched inversion (seasonal 2×2 + tail Woodbury)
+        alphas = self.gate(z).squeeze(-1)  # (B,)
+
+        # seasonal block
+        if p > 0:
+            z_season = z[:, :two_p].view(B, p, 2)
+
+            cos = torch.cos(self.core.omega).view(1, p)
+            sin = torch.sin(self.core.omega).view(1, p)
+            radial = torch.exp(self.core.log_radial).view(1, p)
+
+            alpha_b = alphas.view(B, 1)
+
+            a = (1.0 - alpha_b) + alpha_b * radial * cos
+            kappa = alpha_b * radial * sin
+            det = a * a + kappa * kappa + 1e-9
+
+            y1 = z_season[..., 0]
+            y2 = z_season[..., 1]
+
+            x1 = (a * y1 + kappa * y2) / det
+            x2 = (-kappa * y1 + a * y2) / det
+
+            x_season = torch.stack([x1, x2], dim=-1).view(B, two_p)
         else:
-            alphas = self.gate(z).squeeze(-1)
-            xs = []
-            for i in range(B):
-                y_i = z[i]
-                alpha_i = alphas[i]
+            x_season = z.new_zeros((B, 0))
 
-                if p > 0:
-                    x_season_i = self._invert_seasonal_block_single(y_i[:two_p], alpha_i)
-                else:
-                    x_season_i = y_i.new_zeros(0)
+        # tail block (batched Woodbury)
+        if m > 0 and self.core.lowrank is not None:
+            z_rest = z[:, two_p:]  # (B,m)
+            lowrank = self.core.lowrank
+            U = lowrank.U  # (m,r)
+            V = lowrank.V  # (m,r)
+            r = U.shape[1]
 
-                if m > 0 and self.core.lowrank is not None:
-                    x_rest_i = self._woodbury_inverse_tail_single(y_i[two_p:], alpha_i)
-                    x_i = torch.cat([x_season_i, x_rest_i], dim=0)
-                else:
-                    x_i = x_season_i
+            one_minus = (1.0 - alphas).clamp(min=1e-6)
+            s = (alphas / one_minus).view(B, 1, 1)
 
-                xs.append(x_i.unsqueeze(0))
-            return torch.cat(xs, dim=0)
+            DinvY_b = (z_rest / one_minus.view(B, 1)).unsqueeze(-1)  # (B,m,1)
+            DinvU_b = s * U.unsqueeze(0)                              # (B,m,r)
+
+            Vt = V.T.unsqueeze(0)  # (1,r,m)
+
+            Gram = torch.eye(r, device=z.device, dtype=z.dtype).unsqueeze(0) + (Vt @ DinvU_b)
+            RHS = Vt @ DinvY_b
+
+            Z = torch.linalg.solve(Gram, RHS)                # (B,r,1)
+            term = (DinvU_b @ Z).squeeze(-1)                 # (B,m)
+            x_rest = (DinvY_b.squeeze(-1) - term)            # (B,m)
+        else:
+            x_rest = z.new_zeros((B, 0))
+
+        return torch.cat([x_season, x_rest], dim=-1)
 
     def seasonal_reg_loss(self) -> torch.Tensor:
         return self.core.seasonal_reg_loss()
@@ -709,11 +627,11 @@ class ResidualSeasonalK(nn.Module):
             device = self.core.omega.device
             return torch.tensor(0.0, device=device)
 
-        alpha = torch.sigmoid(self.gate.logit_alpha)
+        α = torch.sigmoid(self.gate.logit_alpha)
         K = self.core.mat(detach=False)
         d = K.shape[0]
         I = torch.eye(d, device=K.device, dtype=K.dtype)
-        M = (1.0 - alpha) * I + alpha * K
+        M = (1.0 - α) * I + α * K
 
         v = torch.randn(d, device=M.device, dtype=M.dtype)
         v = v / (v.norm() + 1e-9)
@@ -721,7 +639,8 @@ class ResidualSeasonalK(nn.Module):
             v = M.T @ (M @ v)
             v = v / (v.norm() + 1e-9)
 
-        r = (M @ v).norm()
+        Mv = M @ v
+        r = Mv.norm()
         excess = torch.clamp(r - rho0, min=0.0)
         return excess ** 2
 
@@ -730,15 +649,13 @@ class ResidualSeasonalK(nn.Module):
 # eSIKAE                                                                #
 # --------------------------------------------------------------------- #
 class eSIKAE(nn.Module):
-    """Extended Slim Invertible Koopman Auto-Encoder."""
-
     def __init__(
         self,
         input_dim: int,
         hidden_dim: int = 64,
         n_layers_encoder: int = 3,
         rank: int = 16,
-        residual: bool | str = "scalar",  # False | "scalar" | "state"
+        residual: bool | str = "scalar",
         share_coup: bool = True,
         even_odd: bool = False,
         flow: str = "RNVP",
@@ -760,7 +677,6 @@ class eSIKAE(nn.Module):
 
         base_dist = MultivariateNormal(torch.zeros(self.latent_dim), torch.eye(self.latent_dim))
         Flow = stacked_NVP if flow.upper() == "RNVP" else stacked_NICE
-
         self.invertible_encoder = Flow(
             input_dim,
             input_dim // 2,
@@ -819,8 +735,9 @@ class eSIKAE(nn.Module):
 
     def sample_decode(self, z: torch.Tensor, n_samples: int = 20) -> torch.Tensor:
         x_samples = []
+        B = z.shape[0]
         for _ in range(n_samples):
-            noise = self._base_dist.sample(z.shape[0]).to(z.device)
+            noise = self._base_dist.sample((B,)).to(z.device)  # ✅ correct sample_shape
             z_noisy = z + noise
             z_noisy = self._apply_latent_residual(z_noisy)
             x_samples.append(self.invertible_encoder.inverse(z_noisy))
@@ -873,7 +790,14 @@ class eSIKAE(nn.Module):
                 if teacher_forcing_prob >= 1.0:
                     z_next = z_teacher_t
                 else:
-                    mask = (torch.rand(z_next_model.shape[0], 1, device=z_next_model.device) < teacher_forcing_prob).float()
+                    mask = (
+                        torch.rand(
+                            z_next_model.shape[0],
+                            1,
+                            device=z_next_model.device,
+                            dtype=z_next_model.dtype,
+                        ) < teacher_forcing_prob
+                    ).float()
                     z_next = mask * z_teacher_t + (1.0 - mask) * z_next_model
             else:
                 z_next = z_next_model
@@ -921,7 +845,7 @@ if __name__ == "__main__":
         hidden_dim=32,
         n_layers_encoder=2,
         rank=4,
-        residual="scalar",
+        residual="state",
         n_seasonal_pairs=2,
         use_latent_residual=True,
     )
