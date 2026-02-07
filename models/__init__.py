@@ -10,30 +10,52 @@ init_code = textwrap.dedent("""
 
 from .ms2o_lite_dyngate import MS2O_LiteDynGate
 
-# Old model (legacy)
+# Legacy eSIKAE (old file)
 from .esikai import eSIKAE
 
-# Core eSIKAE (file: esikae_core.py, class: eSIKAE) -> alias to avoid name clash
-from AIKAE.models.S3K_RFF_MLP import S3K_RFF_MLP
+# NEW: non-invertible S3K + RFF + MLP decoder model (local file)
+try:
+    from .s3k_rff_mlp import S3K_RFF_MLP
+except Exception:
+    S3K_RFF_MLP = None
 
-# NEW: eSIKAE_XT5Fast (file: esikae_xt5_fast.py, class: eSIKAE_XT5Fast)
-from .esikae_xt5_fast import eSIKAE_XT5Fast
+# Dependence-aware wrapper (optional)
+try:
+    from .esikai_corrflow import eSIKAE_CorrFlowTSF
+except Exception:
+    eSIKAE_CorrFlowTSF = None
 
-# Dependence-aware wrapper
-from .esikai_corrflow import eSIKAE_CorrFlowTSF
+# Optional: eSIKAE_XT5Fast
+try:
+    from .esikae_xt5_fast import eSIKAE_XT5Fast
+except Exception:
+    eSIKAE_XT5Fast = None
 
-# STR-AKAI (self-contained, file: STR_AKAI.py)
-from .STR_AKAI import STR_AKAI, STR_AKAI_RFF
+# Optional: STR-AKAI (supports either STR_AKAI.py or str_akai.py)
+try:
+    from .STR_AKAI import STR_AKAI, STR_AKAI_RFF
+except Exception:
+    try:
+        from .str_akai import STR_AKAI, STR_AKAI_RFF
+    except Exception:
+        STR_AKAI = None
+        STR_AKAI_RFF = None
 
 __all__ = [
     "MS2O_LiteDynGate",
     "eSIKAE",
-    "eSIKAE_Core",
-    "eSIKAE_XT5Fast",
-    "eSIKAE_CorrFlowTSF",
-    "STR_AKAI",
-    "STR_AKAI_RFF",
 ]
+
+if S3K_RFF_MLP is not None:
+    __all__.append("S3K_RFF_MLP")
+if eSIKAE_CorrFlowTSF is not None:
+    __all__.append("eSIKAE_CorrFlowTSF")
+if eSIKAE_XT5Fast is not None:
+    __all__.append("eSIKAE_XT5Fast")
+if STR_AKAI is not None:
+    __all__.append("STR_AKAI")
+if STR_AKAI_RFF is not None:
+    __all__.append("STR_AKAI_RFF")
 """).lstrip()
 
 with open(init_path, "w", encoding="utf-8") as f:
