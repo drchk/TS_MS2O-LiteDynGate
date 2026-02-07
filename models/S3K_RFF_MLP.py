@@ -1,4 +1,4 @@
-# AIKAE/models/S3K_RFF_MLP.py
+# AIKAE/models/s3k_rff_mlp.py
 # ------------------------------------------------------------
 # S3K_RFF_MLP: Non-invertible Structured Seasonal-Trend-Residual Koopman
 #              with RFF residual lift + low-rank residual + MLP decoder.

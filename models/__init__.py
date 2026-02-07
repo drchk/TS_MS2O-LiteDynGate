@@ -16,8 +16,9 @@ from .esikai import eSIKAE
 # NEW: non-invertible S3K + RFF + MLP decoder model (local file)
 try:
     from .s3k_rff_mlp import S3K_RFF_MLP
-except Exception:
+except Exception as e:
     S3K_RFF_MLP = None
+    print("Failed to import S3K_RFF_MLP:", repr(e))
 
 # Dependence-aware wrapper (optional)
 try:
