@@ -2,15 +2,24 @@
 # ------------------------------------------------------------
 # Phase-Locked Structured Koopman Forecaster (PLSK-Forecaster)
 # ------------------------------------------------------------
-# Key upgrade (publishable/theoretical):
-#   ✅ Seasonal rotation states initialized by Fourier projection from x
-#      (Koopman eigenfunctions for rotations are Fourier modes).
-#   ✅ Multiple harmonics per period (Fourier series), so seasonality is not limited
-#      to a single sinusoid per period (baseline repeat is non-sinusoidal).
-#   ✅ Optional "hybrid" mode: Fourier init + small learned correction.
+# NEW UPGRADES (low-param, high-ROI):
+#   ✅ Analytic Fourier init for season_z0 (true phase-lock):
+#        season_z0 computed by projecting detrended input onto sin/cos bases
+#        (optionally + tiny learned correction)
+#   ✅ Conditional sparse bank mixing (per-series weights):
+#        bank logits = global_bias + linear(h) -> (B, nP, K), then sparsemax/softmax
+#   ✅ Residual control term (+Bu):
+#        z_{t+1} = z_t M^T + Bu, where u = linear(h) and B is tiny
+#   ✅ Optional cross-period folding (for clear periods):
+#        residual branch runs on block-mean series (length L/w, horizon H/w),
+#        then repeats back to original resolution. Trend+Season stay full-res.
 #
+# Direct multi-horizon: predicts all steps 1..pred_len in one forward.
 # Decomposition:
-#   ŷ = y_trend (anchored Jordan) + y_season (phase-locked Fourier rotations + bank) + y_res (stable residual)
+#   ŷ = y_trend (Jordan anchored) + y_season (phase-locked rotations + bank) + y_res (stable residual)
+#
+# Input:  x of shape (B, seq_len, C)
+# Output: yhat of shape (B, pred_len, C)
 # ------------------------------------------------------------
 
 from __future__ import annotations
@@ -20,7 +29,6 @@ from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
 # -------------------------
@@ -84,10 +92,12 @@ def default_periods_for_dataset(dataset: str) -> List[int]:
 # Trend rollouts (Jordan blocks)
 # ------------------------------------------------------------
 def jordan_trend_rollout(level: torch.Tensor, slope: torch.Tensor, steps: int) -> torch.Tensor:
+    # y_{t+k} = level + k*slope
     k = torch.arange(1, steps + 1, device=level.device, dtype=level.dtype).view(1, steps, 1)
     return level.unsqueeze(1) + k * slope.unsqueeze(1)
 
 def jordan_trend_rollout_degree2(level: torch.Tensor, slope: torch.Tensor, accel: torch.Tensor, steps: int) -> torch.Tensor:
+    # y_{t+k} = level + k*slope + (k*(k-1)/2)*accel
     k = torch.arange(1, steps + 1, device=level.device, dtype=level.dtype).view(1, steps, 1)
     quad = (k * (k - 1) / 2.0)
     return level.unsqueeze(1) + k * slope.unsqueeze(1) + quad * accel.unsqueeze(1)
@@ -124,6 +134,8 @@ class ExpAttnPool(nn.Module):
       w_t ∝ exp(beta * t), normalized over t.
     plus a learnable mix with last value:
       context = alpha * x_last + (1-alpha) * sum_t w_t x_t
+
+    Parameters: beta, logit_alpha (2 scalars).
     """
     def __init__(self, init_beta: float = 0.0, init_alpha: float = 0.5):
         super().__init__()
@@ -132,30 +144,34 @@ class ExpAttnPool(nn.Module):
         self.logit_alpha = nn.Parameter(torch.logit(torch.tensor(init_alpha)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        x: (B, L, C)
+        returns context: (B, C)
+        """
         B, L, C = x.shape
-        # time index centered at last: t in [-(L-1), ..., 0]
+        # time index centered at last for stability: t in [-(L-1), ..., 0]
         t = torch.arange(L, device=x.device, dtype=x.dtype) - (L - 1)
-        logits = self.beta * t
+        logits = self.beta * t  # (L,)
         w = torch.softmax(logits, dim=0).view(1, L, 1)
-        ema = (w * x).sum(dim=1)
-        x_last = x[:, -1, :]
+        ema = (w * x).sum(dim=1)     # (B,C)
+        x_last = x[:, -1, :]         # (B,C)
         alpha = torch.sigmoid(self.logit_alpha)
         return alpha * x_last + (1 - alpha) * ema
 
 
 # ------------------------------------------------------------
-# Seasonal rotations (vectorized)
+# Seasonal rotations with a frequency bank + sparse mixing
 # ------------------------------------------------------------
-def rotation_rollout(z0: torch.Tensor, omegas: torch.Tensor, steps: int) -> torch.Tensor:
+def rotation_rollout_bank(z0: torch.Tensor, omegas: torch.Tensor, steps: int) -> torch.Tensor:
     """
-    z0:     (B, C, K, 2)
-    omegas: (K,)
+    z0:     (B, C, K, 2)  where K = bank size
+    omegas: (K,) angular frequencies
     returns: (B, steps, C, K, 2)
     """
     B, C, K, _ = z0.shape
-    k = torch.arange(1, steps + 1, device=z0.device, dtype=z0.dtype).view(1, steps, 1, 1)
-    omega = omegas.view(1, 1, 1, K)
-    ang = k * omega
+    k = torch.arange(1, steps + 1, device=z0.device, dtype=z0.dtype).view(1, steps, 1, 1)  # (1,H,1,1)
+    omega = omegas.view(1, 1, 1, K)  # (1,1,1,K)
+    ang = k * omega                  # (1,H,1,K)
     cos = torch.cos(ang)
     sin = torch.sin(ang)
 
@@ -172,7 +188,11 @@ def rotation_rollout(z0: torch.Tensor, omegas: torch.Tensor, steps: int) -> torc
 # ------------------------------------------------------------
 class ContractiveLowRankResidual(nn.Module):
     """
-    z_next = rho * Q z, with Q orthogonal via Cayley transform of skew-symmetric A.
+    z_next = rho * Q z, with Q orthogonal via Cayley transform of a skew-symmetric A.
+    A = U V^T - V U^T   (rank <= 2r)
+    Q = (I - A)^{-1}(I + A)  => ||Q||2 = 1  (when invertible), so ||rho Q||2 = rho.
+
+    IMPORTANT (speed): Use compute_Q() once per rollout, then matmul each step.
     """
     def __init__(self, d_res: int, rank: int = 8, rho: float = 0.99):
         super().__init__()
@@ -189,14 +209,13 @@ class ContractiveLowRankResidual(nn.Module):
         return self.U @ self.V.T - self.V @ self.U.T
 
     def compute_Q(self, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        """
+        Q = (I - A)^{-1}(I + A)
+        Differentiable; call ONCE per forward rollout.
+        """
         A = self._A().to(device=device, dtype=dtype)
         I = torch.eye(self.d, device=device, dtype=dtype)
-        return torch.linalg.solve(I - A, I + A)
-
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        Q = self.compute_Q(z.dtype, z.device)
-        M = self.rho() * Q
-        return z @ M.T
+        return torch.linalg.solve(I - A, I + A)  # (d,d)
 
 
 # ------------------------------------------------------------
@@ -215,7 +234,7 @@ class PLSKConfig:
     # trend
     trend_degree: int = 1  # 1 or 2
 
-    # trend correction scales
+    # trend correction scales (CRITICAL for stability on 336/720)
     trend_level_scale: float = 0.10
     trend_slope_scale: float = 0.01
     trend_accel_scale: float = 0.001  # only used for degree-2
@@ -227,7 +246,7 @@ class PLSKConfig:
     periods: Optional[List[int]] = None
     dataset_name: Optional[str] = None
 
-    # encoder mode (for trend/res; season init no longer depends on this)
+    # encoder mode
     encoder_mode: str = "exp_attn"  # "exp_attn" or "flatten"
     exp_attn_init_beta: float = 0.0
     exp_attn_init_alpha: float = 0.5
@@ -237,14 +256,25 @@ class PLSKConfig:
     bank_multipliers: Tuple[int, ...] = (-1, 0, 1)
     bank_sparse: bool = True
 
-    # ✅ season representation capacity
-    season_harmonics: int = 8  # number of Fourier harmonics per period
-    season_init: str = "hybrid"  # "fourier" | "learned" | "hybrid"
-    season_corr_scale: float = 0.10  # only for hybrid
+    # --- NEW: analytic season init + tiny correction
+    season_analytic_init: bool = True
+    season_analytic_detrend: bool = True
+    season_analytic_demean: bool = True
+    season_analytic_scale: float = 2.0  # overall projection scale (later divided by L)
+    season_corr_scale: float = 0.01     # small learned correction magnitude
 
-    # optional: per-sample bank adjustment (small, stable)
-    bank_conditional: bool = True
-    bank_cond_scale: float = 0.5
+    # --- NEW: conditional per-series bank mixing
+    bank_conditional: bool = True       # if False -> global logits only
+    bank_use_global_bias: bool = True   # add learnable global bias even when conditional
+
+    # --- NEW: residual control term (+Bu)
+    residual_control: bool = True
+    d_u: int = 16
+    u_scale: float = 0.10               # keep small for stability
+
+    # --- NEW: optional cross-period folding (residual branch only)
+    cross_period_fold: bool = False
+    fold_period: Optional[int] = None   # if None -> auto choose smallest period dividing seq_len & pred_len
 
 
 # ------------------------------------------------------------
@@ -254,9 +284,10 @@ class PLSKForecaster(nn.Module):
     """
     PLSK-Forecaster with:
       - Trend Jordan rollout (anchored baseline + small learned correction)
-      - Seasonal phase-locked oscillator bank initialized by Fourier projection + harmonics
-      - Contractive residual Koopman operator (Cayley orthogonal * rho)
-      - Cheap exp attention pooling encoder OR flattened window encoder (for trend/res)
+      - Seasonality via true phase-lock (analytic Fourier init) + oscillator bank + sparse mixing
+      - Contractive residual Koopman operator (Cayley orthogonal * rho) with optional +Bu control
+      - Ultra-cheap exp attention pooling encoder OR flattened window encoder
+      - Optional cross-period folding for residual branch (block-mean)
     """
     def __init__(self, n_features: int, cfg: PLSKConfig):
         super().__init__()
@@ -273,13 +304,9 @@ class PLSKForecaster(nn.Module):
         self.bank_multipliers = torch.tensor(cfg.bank_multipliers, dtype=torch.float32)
         self.bank_size = len(cfg.bank_multipliers)
 
-        if cfg.season_harmonics <= 0:
-            raise ValueError("season_harmonics must be >= 1")
-        self.HM = int(cfg.season_harmonics)
-
         self.revin = RevIN(n_features) if cfg.use_revin else None
 
-        # --- Encoder input (trend/res only)
+        # --- Encoder input
         self.exp_pool = None
         if cfg.encoder_mode.lower() == "exp_attn":
             self.exp_pool = ExpAttnPool(cfg.exp_attn_init_beta, cfg.exp_attn_init_alpha)
@@ -296,19 +323,18 @@ class PLSKForecaster(nn.Module):
             nn.GELU(),
         )
 
-        # trend head (zero-init to avoid init blow-up)
+        # trend head (learns corrections; we zero-init to avoid blow-up at init)
         if cfg.trend_degree == 1:
-            self.trend_head = nn.Linear(cfg.d_model, 2 * n_features)
+            self.trend_head = nn.Linear(cfg.d_model, 2 * n_features)  # dlevel, dslope
         elif cfg.trend_degree == 2:
-            self.trend_head = nn.Linear(cfg.d_model, 3 * n_features)
+            self.trend_head = nn.Linear(cfg.d_model, 3 * n_features)  # dlevel, dslope, daccel
         else:
             raise ValueError("trend_degree must be 1 or 2")
         nn.init.zeros_(self.trend_head.weight)
         nn.init.zeros_(self.trend_head.bias)
 
-        # seasonal learned correction head (used in learned/hybrid modes)
-        # shape corresponds to (nP, K, M, C, 2)
-        self.season_head = nn.Linear(cfg.d_model, 2 * n_features * self.n_periods * self.bank_size * self.HM)
+        # seasonal correction head (tiny correction; analytic init handles main z0)
+        self.season_head = nn.Linear(cfg.d_model, 2 * n_features * self.n_periods * self.bank_size)
         nn.init.zeros_(self.season_head.weight)
         nn.init.zeros_(self.season_head.bias)
 
@@ -318,176 +344,177 @@ class PLSKForecaster(nn.Module):
         # stable residual operator
         self.K_res = ContractiveLowRankResidual(cfg.d_res, rank=cfg.res_rank, rho=0.99)
 
-        # residual decoder (keep linear for theory; can swap to MLP later)
+        # residual decoder
         self.res_to_y = nn.Linear(cfg.d_res, n_features)
+        nn.init.zeros_(self.res_to_y.weight)
         nn.init.zeros_(self.res_to_y.bias)
 
-        # bank mixing logits: global per-period
-        self.bank_logits = nn.Parameter(torch.zeros(self.n_periods, self.bank_size))
-
-        # optional per-sample bank adjustment
+        # --- NEW: bank mixing (conditional per-series)
         if cfg.bank_conditional:
             self.bank_head = nn.Linear(cfg.d_model, self.n_periods * self.bank_size)
-            nn.init.zeros_(self.bank_head.weight)
-            nn.init.zeros_(self.bank_head.bias)
         else:
-            self.bank_head = None
+            self.register_parameter("bank_head", None)
 
-        # harmonic gains (positive); initialized so softplus(g)=1
-        init_g = 0.541324854612918  # softplus(init_g) ≈ 1
-        self.harm_gain_param = nn.Parameter(torch.full((self.n_periods, self.HM), init_g))
+        if cfg.bank_use_global_bias:
+            self.bank_logits_bias = nn.Parameter(torch.zeros(self.n_periods, self.bank_size))
+        else:
+            self.register_parameter("bank_logits_bias", None)
 
-        # Precompute omegas and Fourier pseudo-inverses (buffers)
-        self._build_season_buffers()
+        # --- NEW: residual control (+Bu)
+        if cfg.residual_control:
+            self.u_head = nn.Linear(cfg.d_model, cfg.d_u)
+            self.u_to_res = nn.Linear(cfg.d_u, cfg.d_res, bias=False)  # B matrix
+            nn.init.zeros_(self.u_to_res.weight)
+        else:
+            self.register_parameter("u_head", None)
+            self.register_parameter("u_to_res", None)
 
-    # ----------------------------
-    # Fourier init buffers
-    # ----------------------------
-    def _build_season_buffers(self):
-        """
-        Build:
-          season_omegas: (nP, K, M)
-          season_pinv:   (nP, K, M, 2, L)   where pinv = (Phi^T Phi)^-1 Phi^T for Phi=[cos, sin]
-        Time axis uses t in [-(L-1),...,0] so that t=0 aligns with x_last (phase-locked init).
-        """
-        L = self.cfg.seq_len
-        t = (torch.arange(L, dtype=torch.float32) - (L - 1))  # (L,) last time = 0
+        # --- NEW: cross-period folding selection
+        self.fold_w: Optional[int] = None
+        if cfg.cross_period_fold:
+            w = cfg.fold_period
+            if w is None:
+                candidates = [p for p in self.periods if p > 1 and (cfg.seq_len % p == 0) and (cfg.pred_len % p == 0)]
+                w = min(candidates) if len(candidates) > 0 else None
+            if w is not None and w > 1 and (cfg.seq_len % w == 0) and (cfg.pred_len % w == 0):
+                self.fold_w = int(w)
 
-        mult = self.bank_multipliers.float()  # (K,)
-        harms = torch.arange(1, self.HM + 1, dtype=torch.float32)  # (M,)
-
-        omegas = torch.zeros(self.n_periods, self.bank_size, self.HM, dtype=torch.float32)
-        pinv = torch.zeros(self.n_periods, self.bank_size, self.HM, 2, L, dtype=torch.float32)
-
-        I2 = torch.eye(2, dtype=torch.float32)
-        for j, P in enumerate(self.periods):
-            omega0 = 2.0 * math.pi / float(P)
-            # omega(j,k,m) = omega0 * m * (1 + eps * mult_k)
-            for k in range(self.bank_size):
-                for mi in range(self.HM):
-                    w = omega0 * harms[mi] * (1.0 + self.cfg.bank_eps * mult[k])
-                    omegas[j, k, mi] = w
-
-                    # Phi: (L,2)
-                    c = torch.cos(w * t)
-                    s = torch.sin(w * t)
-                    Phi = torch.stack([c, s], dim=-1)  # (L,2)
-
-                    G = Phi.T @ Phi  # (2,2)
-                    # tiny ridge for stability if needed
-                    Ginv = torch.linalg.inv(G + 1e-6 * I2)
-                    pinv[j, k, mi] = (Ginv @ Phi.T)  # (2,L)
-
-        self.register_buffer("season_omegas", omegas, persistent=True)
-        self.register_buffer("season_pinv", pinv, persistent=True)
-
-    # ----------------------------
-    # Encoding
-    # ----------------------------
     def _encode_features(self, x: torch.Tensor) -> torch.Tensor:
         """
         x: (B,L,C) (already normalized if RevIN used)
-        returns: (B, enc_in)
+        returns: features (B, enc_in)
         """
         B, L, C = x.shape
         if self.cfg.encoder_mode.lower() == "flatten":
+            # NOTE: flatten mode expects fixed L==cfg.seq_len
+            if L != self.cfg.seq_len:
+                raise ValueError(f"flatten encoder expects L={self.cfg.seq_len}, got L={L}")
             return x.reshape(B, L * C)
         # exp_attn mode:
         ctx = self.exp_pool(x)                  # (B,C)
         delta = x[:, -1, :] - x[:, 0, :]        # (B,C)
         return torch.cat([ctx, delta], dim=-1)  # (B,2C)
 
-    def _encode(self, x: torch.Tensor):
+    def _encode_h(self, x: torch.Tensor) -> torch.Tensor:
         feats = self._encode_features(x)
-        h = self.enc(feats)
-        trend_raw = self.trend_head(h)
-        season_corr = self.season_head(h)
-        res0 = self.res_head(h)
-        return h, trend_raw, season_corr, res0
+        return self.enc(feats)
 
-    # ----------------------------
-    # Bank weights
-    # ----------------------------
-    def _bank_weights(self, h: torch.Tensor) -> torch.Tensor:
+    def _bank_logits(self, h: torch.Tensor) -> torch.Tensor:
         """
-        returns bank weights: (B, nP, K)
+        returns logits: (B, nP, K) or (1,nP,K) expanded to batch
         """
         B = h.shape[0]
-        base = self.bank_logits.unsqueeze(0).expand(B, -1, -1)  # (B,nP,K)
-        if self.bank_head is not None:
-            delta = self.bank_head(h).view(B, self.n_periods, self.bank_size)
-            logits = base + self.cfg.bank_cond_scale * delta
+        if self.cfg.bank_conditional:
+            logits = self.bank_head(h).view(B, self.n_periods, self.bank_size)
         else:
-            logits = base
+            logits = torch.zeros(B, self.n_periods, self.bank_size, device=h.device, dtype=h.dtype)
 
+        if self.bank_logits_bias is not None:
+            logits = logits + self.bank_logits_bias.to(device=h.device, dtype=h.dtype).view(1, self.n_periods, self.bank_size)
+        return logits
+
+    def _bank_weights(self, logits: torch.Tensor) -> torch.Tensor:
+        """
+        logits: (B,nP,K)
+        returns weights: (B,nP,K)
+        """
         if self.cfg.bank_sparse:
             return sparsemax(logits, dim=-1)
         return torch.softmax(logits, dim=-1)
 
-    # ----------------------------
-    # Fourier init for season states
-    # ----------------------------
-    def _fourier_season_z0(self, x: torch.Tensor) -> torch.Tensor:
+    def _analytic_season_z0(self, x_in: torch.Tensor) -> torch.Tensor:
         """
-        x: (B,L,C) in normalized space
-        returns z0: (B, nP, K, M, C, 2)
+        True phase-lock: compute oscillator initial state by projecting input onto sin/cos bases.
+        Returns season_z0_analytic: (B, nP, K, C, 2)
         """
-        # pinv: (nP,K,M,2,L)
-        pinv = self.season_pinv.to(device=x.device, dtype=x.dtype)
-        # coeffs: (B,C,nP,K,M,2)
-        coeffs = torch.einsum("blc,pkmol->bcpkmo", x, pinv)
-        # -> (B,nP,K,M,C,2)
-        return coeffs.permute(0, 2, 3, 4, 1, 5).contiguous()
+        B, L, C = x_in.shape
+        dtype = x_in.dtype
+        device = x_in.device
 
-    # ----------------------------
-    # Decode season
-    # ----------------------------
-    def _decode_season(self, season_z0: torch.Tensor, bank_w: torch.Tensor, steps: int) -> torch.Tensor:
+        # detrend (remove the line from first->last), then optional demean
+        x_work = x_in
+        if self.cfg.season_analytic_detrend and L >= 2:
+            x0 = x_in[:, 0, :]            # (B,C)
+            xL = x_in[:, -1, :]           # (B,C)
+            slope = (xL - x0) / max(1, (L - 1))
+            i = torch.arange(L, device=device, dtype=dtype).view(1, L, 1)
+            baseline = x0.unsqueeze(1) + i * slope.unsqueeze(1)  # (B,L,C)
+            x_work = x_work - baseline
+
+        if self.cfg.season_analytic_demean:
+            x_work = x_work - x_work.mean(dim=1, keepdim=True)
+
+        # time centered so last observation has t=0 (helps align z0 with forecast rollout)
+        t = torch.arange(L, device=device, dtype=dtype) - (L - 1)  # (L,)
+
+        mult = self.bank_multipliers.to(device=device, dtype=dtype)  # (K,)
+
+        z0_all = []
+        # projection scale ~ (2/L) like DFT amplitude (config provides numerator)
+        proj_scale = (self.cfg.season_analytic_scale / max(1.0, float(L)))
+
+        for P in self.periods:
+            omega0 = 2.0 * math.pi / float(P)
+            omegas = omega0 * (1.0 + self.cfg.bank_eps * mult)  # (K,)
+
+            ang = t.view(L, 1) * omegas.view(1, self.bank_size)  # (L,K)
+            cos = torch.cos(ang)                                  # (L,K)
+            sin = torch.sin(ang)                                  # (L,K)
+
+            # a,b: (B,C,K)
+            a = torch.einsum("blc,lk->bck", x_work, cos)
+            b = torch.einsum("blc,lk->bck", x_work, sin)
+
+            z0 = proj_scale * torch.stack([a, b], dim=-1)  # (B,C,K,2)
+            z0 = z0.permute(0, 2, 1, 3).contiguous()        # (B,K,C,2)
+            z0_all.append(z0)
+
+        return torch.stack(z0_all, dim=1)  # (B,nP,K,C,2)
+
+    def _decode_season(self, season_z0: torch.Tensor, weights: torch.Tensor, steps: int) -> torch.Tensor:
         """
-        season_z0: (B, nP, K, M, C, 2)
-        bank_w:    (B, nP, K)
+        season_z0: (B, nP, K, C, 2)
+        weights:   (B, nP, K)
         returns:   (B, steps, C)
         """
-        B, nP, K, M, C, _ = season_z0.shape
-        omegas = self.season_omegas.to(device=season_z0.device, dtype=season_z0.dtype)  # (nP,K,M)
-
-        harm_gain = F.softplus(self.harm_gain_param).to(season_z0.device, season_z0.dtype)  # (nP,M)
-
+        B, nP, K, C, _ = season_z0.shape
+        mult = self.bank_multipliers.to(season_z0.device, season_z0.dtype)  # (K,)
         y = 0.0
-        for j in range(nP):
-            # z0_j: (B,K,M,C,2) -> (B,C,K*M,2)
-            z0_j = season_z0[:, j]  # (B,K,M,C,2)
-            z0_flat = z0_j.permute(0, 3, 1, 2, 4).reshape(B, C, K * M, 2)
 
-            omegas_flat = omegas[j].reshape(K * M)  # (K*M,)
-            rot = rotation_rollout(z0_flat, omegas_flat, steps=steps)  # (B,H,C,K*M,2)
+        for j, P in enumerate(self.periods):
+            omega0 = 2.0 * math.pi / float(P)
+            omegas = omega0 * (1.0 + self.cfg.bank_eps * mult)  # (K,)
 
-            contrib = rot[..., 0]  # (B,H,C,K*M)
+            # (B,K,C,2) -> (B,C,K,2)
+            z0 = season_z0[:, j].permute(0, 2, 1, 3).contiguous()  # (B,C,K,2)
+            rot = rotation_rollout_bank(z0, omegas=omegas, steps=steps)  # (B,H,C,K,2)
 
-            # weights: bank_w (B,K) times harm_gain (M,)
-            w_km = bank_w[:, j, :].unsqueeze(-1) * harm_gain[j].view(1, 1, M)  # (B,K,M)
-            w_flat = w_km.reshape(B, K * M).view(B, 1, 1, K * M)
+            contrib = rot[..., 0]  # (B,H,C,K) take x-coordinate
 
-            y = y + (contrib * w_flat).sum(dim=-1)  # (B,H,C)
+            w = weights[:, j].view(B, 1, 1, K)  # (B,1,1,K)
+            y = y + (contrib * w).sum(dim=-1)   # (B,H,C)
 
         return y
 
-    # ----------------------------
-    # Residual rollout
-    # ----------------------------
-    def _roll_residual(self, z0: torch.Tensor, steps: int) -> torch.Tensor:
-        Q = self.K_res.compute_Q(z0.dtype, z0.device)
-        M = self.K_res.rho() * Q
+    def _roll_residual(self, z0: torch.Tensor, steps: int, bu: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Fast rollout:
+          compute Q once (one solve), then apply z <- z @ (rho*Q)^T (+ bu) for steps times.
+
+        bu: (B, d_res) constant forcing term (already scaled), or None
+        """
+        Q = self.K_res.compute_Q(z0.dtype, z0.device)          # (d_res,d_res)
+        M = self.K_res.rho() * Q                               # (d_res,d_res)
+
         zs = []
         z = z0
         for _ in range(steps):
             z = z @ M.T
+            if bu is not None:
+                z = z + bu
             zs.append(z)
         return torch.stack(zs, dim=1)  # (B,H,d_res)
 
-    # ----------------------------
-    # Forward
-    # ----------------------------
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         x: (B, seq_len, C)
@@ -498,54 +525,91 @@ class PLSKForecaster(nn.Module):
         else:
             x_in = x
 
-        h, trend_raw, season_corr_raw, res0 = self._encode(x_in)
-
         B, L, C = x_in.shape
         H = self.cfg.pred_len
 
+        # -----------------------------------
+        # Encode full-resolution context
+        # -----------------------------------
+        h = self._encode_h(x_in)
+        trend_raw = self.trend_head(h)
+        season_corr_raw = self.season_head(h)  # correction only (zero-init)
+        res0 = self.res_head(h)
+
+        # bank weights (per-series)
+        bank_logits = self._bank_logits(h)          # (B,nP,K)
+        bank_w = self._bank_weights(bank_logits)    # (B,nP,K)
+
+        # residual control (+Bu)
+        bu_full = None
+        if self.cfg.residual_control:
+            u = self.u_head(h)                      # (B,d_u)
+            bu_full = self.cfg.u_scale * self.u_to_res(u)  # (B,d_res)
+
         # ------------------------------------------------------------
-        # Trend (ANCHOR + SMALL CORRECTION)
+        # Trend (ANCHOR + SMALL CORRECTION)  ✅ critical for 336/720
         # ------------------------------------------------------------
-        level0 = x_in[:, -1, :]
-        slope0 = (x_in[:, -1, :] - x_in[:, 0, :]) / max(1, (L - 1))
+        level0 = x_in[:, -1, :]                                         # (B,C)
+        slope0 = (x_in[:, -1, :] - x_in[:, 0, :]) / max(1, (L - 1))     # (B,C)
 
         if self.cfg.trend_degree == 1:
-            trend_raw = trend_raw.view(B, 2, C)
+            trend_raw = trend_raw.view(B, 2, C)                         # (B,2,C)
             dlevel = self.cfg.trend_level_scale * trend_raw[:, 0, :]
             dslope = self.cfg.trend_slope_scale * trend_raw[:, 1, :]
-            y_trend = jordan_trend_rollout(level0 + dlevel, slope0 + dslope, steps=H)
+
+            level = level0 + dlevel
+            slope = slope0 + dslope
+            y_trend = jordan_trend_rollout(level, slope, steps=H)       # (B,H,C)
+
         else:
-            trend_raw = trend_raw.view(B, 3, C)
+            trend_raw = trend_raw.view(B, 3, C)                         # (B,3,C)
             dlevel = self.cfg.trend_level_scale * trend_raw[:, 0, :]
             dslope = self.cfg.trend_slope_scale * trend_raw[:, 1, :]
             daccel = self.cfg.trend_accel_scale * trend_raw[:, 2, :]
-            y_trend = jordan_trend_rollout_degree2(level0 + dlevel, slope0 + dslope, daccel, steps=H)
+
+            level = level0 + dlevel
+            slope = slope0 + dslope
+            accel = daccel                                              # baseline accel = 0
+            y_trend = jordan_trend_rollout_degree2(level, slope, accel, steps=H)
 
         # ------------------------------------------------------------
-        # Seasonality (Fourier phase-lock + bank + harmonics)
+        # Seasonality (TRUE phase-lock + bank + conditional sparse mixing)
         # ------------------------------------------------------------
-        bank_w = self._bank_weights(h)  # (B,nP,K)
-
-        season_init = self.cfg.season_init.lower().strip()
-        if season_init not in ["fourier", "learned", "hybrid"]:
-            raise ValueError("season_init must be 'fourier', 'learned', or 'hybrid'")
-
-        if season_init == "fourier":
-            season_z0 = self._fourier_season_z0(x_in)  # (B,nP,K,M,C,2)
+        if self.cfg.season_analytic_init:
+            season_z0 = self._analytic_season_z0(x_in)  # (B,nP,K,C,2)
+            season_corr = season_corr_raw.view(B, self.n_periods, self.bank_size, C, 2)
+            season_z0 = season_z0 + self.cfg.season_corr_scale * season_corr
         else:
-            season_corr = season_corr_raw.view(B, self.n_periods, self.bank_size, self.HM, C, 2)
-            if season_init == "learned":
-                season_z0 = season_corr
-            else:
-                season_z0 = self._fourier_season_z0(x_in) + self.cfg.season_corr_scale * season_corr
+            season_z0 = season_corr_raw.view(B, self.n_periods, self.bank_size, C, 2)
 
-        y_season = self._decode_season(season_z0, bank_w=bank_w, steps=H)
+        y_season = self._decode_season(season_z0, weights=bank_w, steps=H)  # (B,H,C)
 
         # ------------------------------------------------------------
-        # Residual (stable rollout)
+        # Residual (stable + fast rollout) + optional cross-period folding
         # ------------------------------------------------------------
-        res_seq = self._roll_residual(res0, steps=H)
-        y_res = self.res_to_y(res_seq)
+        if self.fold_w is not None:
+            # Residual-only folding: run residual on block-mean series, then repeat.
+            w = self.fold_w
+            assert (L % w == 0) and (H % w == 0)
+            Lb = L // w
+            Hb = H // w
+
+            x_block = x_in.view(B, Lb, w, C).mean(dim=2)  # (B,Lb,C)
+
+            h_b = self._encode_h(x_block)
+            res0_b = self.res_head(h_b)
+
+            bu_b = None
+            if self.cfg.residual_control:
+                u_b = self.u_head(h_b)
+                bu_b = self.cfg.u_scale * self.u_to_res(u_b)  # (B,d_res)
+
+            res_seq_b = self._roll_residual(res0_b, steps=Hb, bu=bu_b)  # (B,Hb,d_res)
+            y_res_b = self.res_to_y(res_seq_b)                          # (B,Hb,C)
+            y_res = y_res_b.repeat_interleave(w, dim=1)                 # (B,H,C)
+        else:
+            res_seq = self._roll_residual(res0, steps=H, bu=bu_full)     # (B,H,d_res)
+            y_res = self.res_to_y(res_seq)                               # (B,H,C)
 
         yhat = y_trend + y_season + y_res
 
@@ -554,19 +618,29 @@ class PLSKForecaster(nn.Module):
 
         return yhat
 
-    # -------------------------
-    # Logging helpers
-    # -------------------------
+    # Debugging/logging helper
     @torch.no_grad()
-    def seasonal_bank_weights(self) -> torch.Tensor:
-        # global bank weights (not conditional); for quick display only
-        if self.cfg.bank_sparse:
-            return sparsemax(self.bank_logits, dim=-1).detach().cpu()
-        return torch.softmax(self.bank_logits, dim=-1).detach().cpu()
+    def seasonal_bank_weights(self, x: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        If x provided: returns per-series weights (B,nP,K).
+        Else: returns global bias weights only (1,nP,K) if available, otherwise None.
+        """
+        if x is None:
+            if self.bank_logits_bias is None:
+                return torch.empty(0)
+            logits = self.bank_logits_bias.unsqueeze(0)
+            if self.cfg.bank_sparse:
+                return sparsemax(logits, dim=-1).cpu()
+            return torch.softmax(logits, dim=-1).cpu()
 
-    @torch.no_grad()
-    def harmonic_gains(self) -> torch.Tensor:
-        return F.softplus(self.harm_gain_param).detach().cpu()
+        if self.revin is not None:
+            x_in = self.revin.norm(x)
+        else:
+            x_in = x
+        h = self._encode_h(x_in)
+        logits = self._bank_logits(h)
+        w = self._bank_weights(logits)
+        return w.detach().cpu()
 
 
 # -------------------------
@@ -579,7 +653,7 @@ if __name__ == "__main__":
 
     cfg = PLSKConfig(
         seq_len=96,
-        pred_len=336,
+        pred_len=720,
         dataset_name="ETTm1",
         encoder_mode="exp_attn",
         bank_eps=0.01,
@@ -592,17 +666,27 @@ if __name__ == "__main__":
         use_revin=True,
         trend_level_scale=0.10,
         trend_slope_scale=0.01,
-        season_harmonics=8,
-        season_init="hybrid",
-        season_corr_scale=0.10,
+
+        # NEW switches
+        season_analytic_init=True,
+        season_corr_scale=0.01,
         bank_conditional=True,
-        bank_cond_scale=0.5,
+        bank_use_global_bias=True,
+        residual_control=True,
+        d_u=16,
+        u_scale=0.10,
+
+        # optional: residual-only folding (auto-picks smallest period dividing L and H)
+        cross_period_fold=True,
+        fold_period=None,
     )
+
     model = PLSKForecaster(n_features=C, cfg=cfg)
     yhat = model(x)
     print("yhat:", yhat.shape)
-    print("global bank weights:", model.seasonal_bank_weights())
-    print("harmonic gains (first period):", model.harmonic_gains()[0])
+    print("fold_w:", model.fold_w)
+    w = model.seasonal_bank_weights(x)
+    print("bank weights:", w.shape, "example[0]:", w[0])
     if hasattr(model, "exp_pool") and model.exp_pool is not None:
         print("beta:", float(model.exp_pool.beta), "alpha:", float(torch.sigmoid(model.exp_pool.logit_alpha)))
     print("rho:", float(torch.sigmoid(model.K_res.rho_param)))
