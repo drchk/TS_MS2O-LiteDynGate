@@ -13,6 +13,14 @@ from .ms2o_lite_dyngate import MS2O_LiteDynGate
 # Legacy eSIKAE (old file)
 from .esikai import eSIKAE
 
+# NEW: Phase-Locked Structured Koopman Forecaster (PLSK-Forecaster)
+try:
+    from .plsk_forecaster import PLSKForecaster, PLSKConfig
+except Exception as e:
+    PLSKForecaster = None
+    PLSKConfig = None
+    print("Failed to import PLSKForecaster/PLSKConfig:", repr(e))
+
 # NEW: non-invertible S3K + RFF + MLP decoder model (local file)
 try:
     from .s3k_rff_mlp import S3K_RFF_MLP
@@ -46,6 +54,11 @@ __all__ = [
     "MS2O_LiteDynGate",
     "eSIKAE",
 ]
+
+if PLSKForecaster is not None:
+    __all__.append("PLSKForecaster")
+if PLSKConfig is not None:
+    __all__.append("PLSKConfig")
 
 if S3K_RFF_MLP is not None:
     __all__.append("S3K_RFF_MLP")
