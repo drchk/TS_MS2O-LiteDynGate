@@ -13,6 +13,28 @@ from .ms2o_lite_dyngate import MS2O_LiteDynGate
 # Legacy eSIKAE (old file)
 from .esikai import eSIKAE
 
+# NEW: eSIKAE + Koopman-CRF + Low-rank Channel Mixing utilities (new file)
+try:
+    # file name you should save as: models/esikai_crfmix.py
+    from .esikai_crfmix import (
+        eSIKAE_CRF_Mix,
+        LowRankChannelMix,
+        HorizonPrecision,
+        horizon_crf_loss,
+        smoothness_penalty,
+        sample_horizon,
+        HorizonSample,
+    )
+except Exception as e:
+    eSIKAE_CRF_Mix = None
+    LowRankChannelMix = None
+    HorizonPrecision = None
+    horizon_crf_loss = None
+    smoothness_penalty = None
+    sample_horizon = None
+    HorizonSample = None
+    print("Failed to import eSIKAE_CRF_Mix stack:", repr(e))
+
 # NEW: Phase-Locked Structured Koopman Forecaster (PLSK-Forecaster)
 try:
     from .plsk_forecaster import PLSKForecaster, PLSKConfig
@@ -54,6 +76,22 @@ __all__ = [
     "MS2O_LiteDynGate",
     "eSIKAE",
 ]
+
+# eSIKAE-CRFMix stack
+if eSIKAE_CRF_Mix is not None:
+    __all__.append("eSIKAE_CRF_Mix")
+if LowRankChannelMix is not None:
+    __all__.append("LowRankChannelMix")
+if HorizonPrecision is not None:
+    __all__.append("HorizonPrecision")
+if horizon_crf_loss is not None:
+    __all__.append("horizon_crf_loss")
+if smoothness_penalty is not None:
+    __all__.append("smoothness_penalty")
+if sample_horizon is not None:
+    __all__.append("sample_horizon")
+if HorizonSample is not None:
+    __all__.append("HorizonSample")
 
 if PLSKForecaster is not None:
     __all__.append("PLSKForecaster")
