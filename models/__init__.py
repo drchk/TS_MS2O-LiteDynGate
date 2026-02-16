@@ -19,11 +19,23 @@ from .esikai import eSIKAE
 #
 # Robust import: import module first, then getattr symbols.
 # This prevents "cannot import name ..." masking the REAL error.
+#
+# NOTE (IMPORTANT):
+# - The updated esikai_crfmix.py exports:
+#     eSIKAE_CRF_Mix, LowRankChannelMix, HorizonPrecision,
+#     crf_tridiag_nll_from_logits, HorizonPrecisionPSD, horizon_psd_loss,
+#     smoothness_penalty, sample_horizon, HorizonSample
+# - It does NOT export: horizon_crf_loss (old name)
 # ============================================================
+
 eSIKAE_CRF_Mix = None
 LowRankChannelMix = None
 HorizonPrecision = None
-horizon_crf_loss = None
+
+# Updated / correct exports from esikai_crfmix.py
+crf_tridiag_nll_from_logits = None
+HorizonPrecisionPSD = None
+horizon_psd_loss = None
 smoothness_penalty = None
 sample_horizon = None
 HorizonSample = None
@@ -31,19 +43,24 @@ HorizonSample = None
 try:
     from . import esikai_crfmix as _crfmix
 
-    eSIKAE_CRF_Mix      = getattr(_crfmix, "eSIKAE_CRF_Mix", None)
-    LowRankChannelMix   = getattr(_crfmix, "LowRankChannelMix", None)
-    HorizonPrecision    = getattr(_crfmix, "HorizonPrecision", None)
-    horizon_crf_loss    = getattr(_crfmix, "horizon_crf_loss", None)
-    smoothness_penalty  = getattr(_crfmix, "smoothness_penalty", None)
-    sample_horizon      = getattr(_crfmix, "sample_horizon", None)
-    HorizonSample       = getattr(_crfmix, "HorizonSample", None)
+    eSIKAE_CRF_Mix              = getattr(_crfmix, "eSIKAE_CRF_Mix", None)
+    LowRankChannelMix           = getattr(_crfmix, "LowRankChannelMix", None)
+    HorizonPrecision            = getattr(_crfmix, "HorizonPrecision", None)
+
+    crf_tridiag_nll_from_logits = getattr(_crfmix, "crf_tridiag_nll_from_logits", None)
+    HorizonPrecisionPSD         = getattr(_crfmix, "HorizonPrecisionPSD", None)
+    horizon_psd_loss            = getattr(_crfmix, "horizon_psd_loss", None)
+    smoothness_penalty          = getattr(_crfmix, "smoothness_penalty", None)
+    sample_horizon              = getattr(_crfmix, "sample_horizon", None)
+    HorizonSample               = getattr(_crfmix, "HorizonSample", None)
 
     missing = [name for name, obj in [
         ("eSIKAE_CRF_Mix", eSIKAE_CRF_Mix),
         ("LowRankChannelMix", LowRankChannelMix),
         ("HorizonPrecision", HorizonPrecision),
-        ("horizon_crf_loss", horizon_crf_loss),
+        ("crf_tridiag_nll_from_logits", crf_tridiag_nll_from_logits),
+        ("HorizonPrecisionPSD", HorizonPrecisionPSD),
+        ("horizon_psd_loss", horizon_psd_loss),
         ("smoothness_penalty", smoothness_penalty),
         ("sample_horizon", sample_horizon),
         ("HorizonSample", HorizonSample),
@@ -103,8 +120,14 @@ if LowRankChannelMix is not None:
     __all__.append("LowRankChannelMix")
 if HorizonPrecision is not None:
     __all__.append("HorizonPrecision")
-if horizon_crf_loss is not None:
-    __all__.append("horizon_crf_loss")
+
+# updated exports (no horizon_crf_loss!)
+if crf_tridiag_nll_from_logits is not None:
+    __all__.append("crf_tridiag_nll_from_logits")
+if HorizonPrecisionPSD is not None:
+    __all__.append("HorizonPrecisionPSD")
+if horizon_psd_loss is not None:
+    __all__.append("horizon_psd_loss")
 if smoothness_penalty is not None:
     __all__.append("smoothness_penalty")
 if sample_horizon is not None:
