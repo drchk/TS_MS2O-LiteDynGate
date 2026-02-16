@@ -1,26 +1,24 @@
 # esikai_crfmix.py -----------------------------------------------------------
 # eSIKAE-CRFMix: Extended Slim Invertible Koopman Auto-Encoder + utilities
 #
-# Updates requested (1,2,3):
-#  (1) Koopman-CRF utilities included here (HorizonPrecision + PSD loss).
-#      (You still apply the loss in the training loop; model file provides the module.)
-#  (2) Low-rank invertible CHANNEL MIXER included (Woodbury-invertible) to enable
-#      cross-channel interactions before flattening B*C.
-#  (3) Multi-horizon training is a TRAINING-LOOP change; helpers included (mask + sampling).
+# ✅ Fix: HorizonPrecision now outputs per-horizon logits sized pred_len
+#    (diag_logits: [N,pred_len], off_logits: [N,pred_len])
+#    so your training loop cannot accidentally get [N,C] anymore.
+#
+# Also included:
+#  (1) Koopman-CRF utilities (HorizonPrecision + tridiag CRF NLL).
+#  (2) Low-rank invertible CHANNEL MIXER (Woodbury).
+#  (3) Multi-horizon sampling helper (mask).
 #
 # New main model name:
-#   ✅ eSIKAE_CRF_Mix  (so you can load it separately from old eSIKAE)
-#
-# Notes:
-# - This file keeps your Koopman core exactly as-is.
-# - It FIXES inverse splitting for even_odd=True in NICE / RealNVP (correct invertibility).
+#   ✅ eSIKAE_CRF_Mix
 # ---------------------------------------------------------------------------
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple, Dict, Any
 
 import torch
 import torch.nn as nn
@@ -46,8 +44,7 @@ class NICE(nn.Module):
     def _split(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         if not self.even_odd:
             return x[:, : x.shape[1] // 2], x[:, x.shape[1] // 2 :]
-        else:
-            return x[:, ::2], x[:, 1::2]
+        return x[:, ::2], x[:, 1::2]
 
     def _merge(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
         if not self.even_odd:
@@ -127,8 +124,7 @@ class R_NVP(nn.Module):
     def _split(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         if not self.even_odd:
             return x[:, : x.shape[1] // 2], x[:, x.shape[1] // 2 :]
-        else:
-            return x[:, ::2], x[:, 1::2]
+        return x[:, ::2], x[:, 1::2]
 
     def _merge(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
         if not self.even_odd:
@@ -193,14 +189,11 @@ class stacked_NVP(nn.Module):
 # Low-rank Koopman operator K = U Vᵀ                                   #
 # --------------------------------------------------------------------- #
 class LowRankK(nn.Module):
-    """Low-rank Koopman operator with rank r ≪ d."""
-
     def __init__(self, d: int, r: int = 16, orthogonal_init: bool = False):
         super().__init__()
         self.d, self.r = d, r
         self.U = nn.Parameter(torch.randn(d, r) / math.sqrt(d))
         self.V = nn.Parameter(torch.randn(d, r) / math.sqrt(d))
-
         if orthogonal_init:
             with torch.no_grad():
                 q, _ = torch.linalg.qr(torch.randn(d, r))
@@ -232,7 +225,6 @@ class SeasonalLowRankK(nn.Module):
         self.d = d
         self.r = r
         self.n_seasonal_pairs = n_seasonal_pairs
-
         self.omega = nn.Parameter(torch.randn(n_seasonal_pairs))
         self.log_radial = nn.Parameter(torch.zeros(n_seasonal_pairs))
 
@@ -240,7 +232,7 @@ class SeasonalLowRankK(nn.Module):
         self.remaining_dim = remaining_dim
         self.lowrank = LowRankK(remaining_dim, r, orthogonal_init) if remaining_dim > 0 else None
 
-    def mat_seasonal(self) -> torch.Tensor:
+    def mat(self, detach: bool = True) -> torch.Tensor:
         device = self.omega.device
         d = self.d
         p = self.n_seasonal_pairs
@@ -257,14 +249,11 @@ class SeasonalLowRankK(nn.Module):
 
         if self.lowrank is not None:
             K[2 * p :, 2 * p :] = self.lowrank.mat(detach=False)
-        return K
 
-    def mat(self, detach: bool = True) -> torch.Tensor:
-        M = self.mat_seasonal()
-        return M.detach() if detach else M
+        return K.detach() if detach else K
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        B, D = z.shape
+        B, _ = z.shape
         p = self.n_seasonal_pairs
 
         z_season = z[:, : 2 * p]
@@ -277,7 +266,6 @@ class SeasonalLowRankK(nn.Module):
 
         x = z_season[..., 0:1]
         y = z_season[..., 1:2]
-
         x_new = radial * (cos * x - sin * y)
         y_new = radial * (sin * x + cos * y)
         z_season_new = torch.cat([x_new, y_new], dim=-1).view(B, 2 * p)
@@ -285,6 +273,7 @@ class SeasonalLowRankK(nn.Module):
         if self.remaining_dim > 0:
             z_rest_new = self.lowrank(z_rest)
             return torch.cat([z_season_new, z_rest_new], dim=-1)
+
         return z_season_new
 
     def seasonal_reg_loss(self) -> torch.Tensor:
@@ -347,10 +336,6 @@ class ResidualLowRankK(nn.Module):
         return (1 - a) * z + a * self.core(z)
 
     def inverse(self, z: torch.Tensor) -> torch.Tensor:
-        """
-        Invert residual map using Woodbury.
-        Supports scalar or state gate.
-        """
         B, d = z.shape
         assert d == self.d
 
@@ -359,7 +344,6 @@ class ResidualLowRankK(nn.Module):
 
             U, V = self.core.U, self.core.V
             r = U.shape[1]
-
             Y = z.transpose(0, 1)  # (d,B)
 
             one_minus = (1.0 - a).clamp(min=1e-6)
@@ -373,7 +357,6 @@ class ResidualLowRankK(nn.Module):
             RHS = V.T @ DinvY
             Z = torch.linalg.solve(Gram, RHS)
             X = DinvY - (DinvU @ Z)
-
             return X.transpose(0, 1)
 
         # state gate: batched Woodbury
@@ -381,16 +364,15 @@ class ResidualLowRankK(nn.Module):
         U, V = self.core.U, self.core.V
         r = U.shape[1]
 
-        one_minus = (1.0 - alphas).clamp(min=1e-6)     # (B,)
-        s = (alphas / one_minus).view(B, 1, 1)         # (B,1,1)
+        one_minus = (1.0 - alphas).clamp(min=1e-6)
+        s = (alphas / one_minus).view(B, 1, 1)
 
         DinvY_b = (z / one_minus.view(B, 1)).unsqueeze(-1)  # (B,d,1)
         DinvU_b = s * U.unsqueeze(0)                        # (B,d,r)
 
         Vt = V.T.unsqueeze(0)  # (1,r,d)
-        Gram = torch.eye(r, device=z.device, dtype=z.dtype).unsqueeze(0) + (Vt @ DinvU_b)  # (B,r,r)
-        RHS = Vt @ DinvY_b  # (B,r,1)
-
+        Gram = torch.eye(r, device=z.device, dtype=z.dtype).unsqueeze(0) + (Vt @ DinvU_b)
+        RHS = Vt @ DinvY_b
         Z = torch.linalg.solve(Gram, RHS)
         X = DinvY_b.squeeze(-1) - (DinvU_b @ Z).squeeze(-1)
         return X
@@ -430,116 +412,11 @@ class ResidualSeasonalK(nn.Module):
         a = self.gate(z)
         return (1 - a) * z + a * self.core(z)
 
-    def inverse(self, z: torch.Tensor) -> torch.Tensor:
-        # keep your existing logic (omitted here for brevity in comments; code is identical to your version)
-        B, d = z.shape
-        assert d == self.d
-        p = self.core.n_seasonal_pairs
-        m = self.core.remaining_dim
-        two_p = 2 * p
-
-        if self.gate.mode == "scalar":
-            alpha = torch.sigmoid(self.gate.logit_alpha)
-
-            z_season = z[:, :two_p] if p > 0 else None
-            z_rest = z[:, two_p:] if m > 0 else None
-
-            if p > 0:
-                z_season_v = z_season.view(B, p, 2)
-                cos = torch.cos(self.core.omega)
-                sin = torch.sin(self.core.omega)
-                radial = torch.exp(self.core.log_radial)
-
-                a = (1.0 - alpha) + alpha * radial * cos
-                kappa = alpha * radial * sin
-                a = a.view(1, p)
-                kappa = kappa.view(1, p)
-                det = a * a + kappa * kappa + 1e-9
-
-                y1 = z_season_v[..., 0]
-                y2 = z_season_v[..., 1]
-                x1 = (a * y1 + kappa * y2) / det
-                x2 = (-kappa * y1 + a * y2) / det
-                x_season = torch.stack([x1, x2], dim=-1).view(B, two_p)
-            else:
-                x_season = None
-
-            if m > 0 and self.core.lowrank is not None:
-                lowrank = self.core.lowrank
-                U, V = lowrank.U, lowrank.V
-                r = U.shape[1]
-
-                Y = z_rest.transpose(0, 1)  # (m,B)
-                one_minus = (1.0 - alpha).clamp(min=1e-6)
-                Dinv = 1.0 / one_minus
-
-                U_tilde = alpha * U
-                DinvY = Dinv * Y
-                DinvU = Dinv * U_tilde
-
-                Gram = torch.eye(r, device=Y.device, dtype=Y.dtype) + V.T @ DinvU
-                RHS = V.T @ DinvY
-                Z = torch.linalg.solve(Gram, RHS)
-                X_tail = DinvY - (DinvU @ Z)
-                x_rest = X_tail.transpose(0, 1)
-            else:
-                x_rest = None
-
-            if p > 0 and m > 0:
-                return torch.cat([x_season, x_rest], dim=-1)
-            if p > 0:
-                return x_season
-            return x_rest
-
-        # state gate: batched inversion (same as your code)
-        alphas = self.gate(z).squeeze(-1)
-
-        if p > 0:
-            z_season = z[:, :two_p].view(B, p, 2)
-            cos = torch.cos(self.core.omega).view(1, p)
-            sin = torch.sin(self.core.omega).view(1, p)
-            radial = torch.exp(self.core.log_radial).view(1, p)
-            alpha_b = alphas.view(B, 1)
-
-            a = (1.0 - alpha_b) + alpha_b * radial * cos
-            kappa = alpha_b * radial * sin
-            det = a * a + kappa * kappa + 1e-9
-
-            y1 = z_season[..., 0]
-            y2 = z_season[..., 1]
-            x1 = (a * y1 + kappa * y2) / det
-            x2 = (-kappa * y1 + a * y2) / det
-            x_season = torch.stack([x1, x2], dim=-1).view(B, two_p)
-        else:
-            x_season = z.new_zeros((B, 0))
-
-        if m > 0 and self.core.lowrank is not None:
-            z_rest = z[:, two_p:]
-            lowrank = self.core.lowrank
-            U, V = lowrank.U, lowrank.V
-            r = U.shape[1]
-
-            one_minus = (1.0 - alphas).clamp(min=1e-6)
-            s = (alphas / one_minus).view(B, 1, 1)
-
-            DinvY_b = (z_rest / one_minus.view(B, 1)).unsqueeze(-1)
-            DinvU_b = s * U.unsqueeze(0)
-            Vt = V.T.unsqueeze(0)
-
-            Gram = torch.eye(r, device=z.device, dtype=z.dtype).unsqueeze(0) + (Vt @ DinvU_b)
-            RHS = Vt @ DinvY_b
-            Z = torch.linalg.solve(Gram, RHS)
-
-            x_rest = DinvY_b.squeeze(-1) - (DinvU_b @ Z).squeeze(-1)
-        else:
-            x_rest = z.new_zeros((B, 0))
-
-        return torch.cat([x_season, x_rest], dim=-1)
-
     def seasonal_reg_loss(self) -> torch.Tensor:
         return self.core.seasonal_reg_loss()
 
     def stability_reg_loss(self, rho0: float = 1.0, n_power_iters: int = 5) -> torch.Tensor:
+        # only meaningful for scalar gate; for state gate return 0 (like your earlier logic)
         if self.gate.mode != "scalar":
             return torch.tensor(0.0, device=self.core.omega.device)
 
@@ -579,7 +456,6 @@ class LowRankChannelMix(nn.Module):
         self.B = nn.Parameter(init_scale * torch.randn(n_channels, rank))
 
     def _gram(self, dtype=None, device=None) -> torch.Tensor:
-        # G = I + B^T A  (r x r)
         A = self.A
         B = self.B
         if dtype is not None:
@@ -597,35 +473,160 @@ class LowRankChannelMix(nn.Module):
 
     def inverse(self, x: torch.Tensor) -> torch.Tensor:
         # x: (..., C)
-        G = self._gram(dtype=x.dtype, device=x.device)           # (r,r)
-        # y = (xA) G^{-1}  but we want row-wise multiply; use solve on transpose:
-        XA = x @ self.A                                           # (..., r)
-        # Solve (G^T) Y^T = (XA^T)
-        Y = torch.linalg.solve(G.T, XA.reshape(-1, self.r).T).T    # (N, r)
-        Y = Y.reshape(*XA.shape)
+        G = self._gram(dtype=x.dtype, device=x.device)  # (r,r)
+        XA = x @ self.A                                 # (..., r)
+        Y = torch.linalg.solve(G.T, XA.reshape(-1, self.r).T).T.reshape(*XA.shape)  # XA @ G^{-1}
         return x - (Y @ self.B.T)
 
     def logabsdet(self, dtype=None, device=None) -> torch.Tensor:
-        # log|det(M)| = log|det(I + B^T A)|
         G = self._gram(dtype=dtype, device=device)
-        return torch.logdet(G).abs()
+        sign, logabs = torch.linalg.slogdet(G)
+        return logabs
 
 
 # ===================================================================== #
-# (1) Koopman-CRF utilities: PSD horizon precision + loss               #
+# (1) CRF utilities: per-horizon tridiagonal precision                    #
 # ===================================================================== #
 class HorizonPrecision(nn.Module):
     """
-    Input-conditioned PSD horizon precision:
-      P = B^T B + Diag(d), B is conv kernel over horizon.
-    We enforce:
-      - ||k||=1  (scale fix)
-      - d is monotone increasing (cumsum of positive increments)
-      - mean(d)=1 (scale fix; prevents trivial downweighting)
+    ✅ CRF-ready horizon precision head.
+
+    Given cond [N,cond_dim], outputs:
+      diag_logits: [N, pred_len]
+      off_logits:  [N, pred_len]   (we will later set off[:,0]=0)
+
+    It also includes a learnable global time-bias so even weak conditioning
+    doesn't collapse to constant precision across horizon.
+    """
+    def __init__(
+        self,
+        cond_dim: int,
+        pred_len: int,
+        hidden: int = 128,
+        n_layers: int = 2,
+        use_offdiag: bool = True,
+        init_offdiag: float = 0.0,
+        use_time_bias: bool = True,
+    ):
+        super().__init__()
+        assert pred_len >= 8, f"pred_len looks wrong ({pred_len}). You likely passed n_features by mistake."
+
+        self.pred_len = int(pred_len)
+        self.use_offdiag = bool(use_offdiag)
+
+        layers = []
+        in_dim = cond_dim
+        for _ in range(max(1, n_layers)):
+            layers += [nn.Linear(in_dim, hidden), nn.ReLU()]
+            in_dim = hidden
+
+        out_dim = self.pred_len + (self.pred_len if self.use_offdiag else 0)
+        layers += [nn.Linear(in_dim, out_dim)]
+        self.net = nn.Sequential(*layers)
+
+        self.use_time_bias = bool(use_time_bias)
+        if self.use_time_bias:
+            self.diag_bias = nn.Parameter(torch.zeros(self.pred_len))
+            if self.use_offdiag:
+                self.off_bias = nn.Parameter(torch.zeros(self.pred_len))
+            else:
+                self.off_bias = None
+        else:
+            self.diag_bias = None
+            self.off_bias = None
+
+        # optional init for offdiag (often helpful to start near 0)
+        self._init_offdiag = float(init_offdiag)
+
+    def forward(self, cond: torch.Tensor) -> Dict[str, torch.Tensor]:
+        out = self.net(cond)  # [N, pred_len(+pred_len)]
+
+        diag_logits = out[:, : self.pred_len]
+        if self.use_time_bias:
+            diag_logits = diag_logits + self.diag_bias.view(1, self.pred_len)
+
+        if self.use_offdiag:
+            off_logits = out[:, self.pred_len : self.pred_len + self.pred_len]
+            if self._init_offdiag != 0.0:
+                off_logits = off_logits + self._init_offdiag
+            if self.use_time_bias and (self.off_bias is not None):
+                off_logits = off_logits + self.off_bias.view(1, self.pred_len)
+            return {"diag_logits": diag_logits, "off_logits": off_logits}
+
+        return {"diag_logits": diag_logits}
+
+
+def crf_tridiag_nll_from_logits(
+    err: torch.Tensor,            # [N, T]
+    diag_logits: torch.Tensor,    # [N, T]
+    off_logits: Optional[torch.Tensor] = None,  # [N, T] (we will enforce off[:,0]=0)
+    *,
+    s_scale: float = 0.25,
+    min_l: float = 1e-3,
+    smooth_w: float = 0.0,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """
+    Tridiagonal precision CRF via Cholesky L (lower bidiagonal):
+      L_{t,t} = l_t > 0
+      L_{t,t-1} = s_t  (s_0 = 0)
+    P = L L^T, and NLL ~ 0.5 (||L^T e||^2 - logdet(P))
+
+    Returns:
+      nll (+ smoothness if smooth_w>0), dbg dict
+    """
+    assert err.dim() == 2, f"err must be [N,T], got {err.shape}"
+    N, T = err.shape
+    assert diag_logits.shape == (N, T), f"diag_logits must be [N,T]={N,T}, got {diag_logits.shape}"
+
+    l = F.softplus(diag_logits) + min_l  # [N,T]
+
+    if off_logits is None:
+        s = torch.zeros_like(l)
+    else:
+        assert off_logits.shape == (N, T), f"off_logits must be [N,T]={N,T}, got {off_logits.shape}"
+        s = torch.tanh(off_logits) * s_scale
+        s[:, 0] = 0.0
+
+    # y = L^T err  (upper bidiagonal)
+    y = l * err
+    y[:, :-1] = y[:, :-1] + s[:, 1:] * err[:, 1:]
+
+    quad = (y * y).sum(dim=-1)                       # [N]
+    logdet = 2.0 * torch.log(l).sum(dim=-1)          # [N]
+    nll = 0.5 * (quad - logdet)                      # [N]
+    nll_mean = nll.mean()
+
+    smooth = err.new_tensor(0.0)
+    if smooth_w > 0:
+        logl = torch.log(l)
+        smooth_l = (logl[:, 1:] - logl[:, :-1]).pow(2).mean()
+        smooth_s = (s[:, 1:] - s[:, :-1]).pow(2).mean()
+        smooth = 0.5 * smooth_l + 0.5 * smooth_s
+        nll_mean = nll_mean + smooth_w * smooth
+
+    dbg = {
+        "l_min": float(l.min().detach().cpu()),
+        "l_mean": float(l.mean().detach().cpu()),
+        "l_max": float(l.max().detach().cpu()),
+        "s_abs_mean": float(s.abs().mean().detach().cpu()),
+        "nll": float(nll_mean.detach().cpu()),
+        "smooth": float(smooth.detach().cpu()),
+    }
+    return nll_mean, dbg
+
+
+# ===================================================================== #
+# Optional: keep your PSD-conv style precision too (renamed)            #
+# ===================================================================== #
+class HorizonPrecisionPSD(nn.Module):
+    """
+    Old PSD-conv-style:
+      outputs kernel k (bw) and diagonal weights d (pred_len)
     """
     def __init__(self, cond_dim: int, pred_len: int, bw: int = 7, hidden: int = 128):
         super().__init__()
-        assert bw >= 3 and bw % 2 == 1, "use odd bandwidth like 5/7/9/11"
+        assert bw >= 3 and bw % 2 == 1
+        assert pred_len >= 8
         self.pred_len = pred_len
         self.bw = bw
         self.net = nn.Sequential(
@@ -648,27 +649,14 @@ class HorizonPrecision(nn.Module):
         return k, d
 
 
-def horizon_crf_loss(residual: torch.Tensor, k: torch.Tensor, d: torch.Tensor, bw: int, conv_weight: float = 0.5) -> torch.Tensor:
-    """
-    residual: (N, T)  where T = pred_len
-    k:        (N, bw)
-    d:        (N, T)  positive, mean-normalized, monotone
-
-    Loss = mean[d_t * r_t^2] + conv_weight * mean[(ConvSame(r,k))^2]
-    """
+def horizon_psd_loss(residual: torch.Tensor, k: torch.Tensor, d: torch.Tensor, bw: int, conv_weight: float = 0.5) -> torch.Tensor:
     N, T = residual.shape
     pad = bw // 2
-
-    x = residual.unsqueeze(1)                          # (N,1,T)
-    x = F.pad(x, (pad, pad), mode="constant", value=0) # (N,1,T+2p)
-    x_unf = x.unfold(dimension=2, size=bw, step=1)     # (N,1,T,bw)
-    x_unf = x_unf.squeeze(1)                           # (N,T,bw)
-
-    y = (x_unf * k.unsqueeze(1)).sum(dim=-1)           # (N,T)
-
-    term_diag = (d * (residual ** 2)).mean()
-    term_conv = (y ** 2).mean()
-    return term_diag + conv_weight * term_conv
+    x = residual.unsqueeze(1)
+    x = F.pad(x, (pad, pad), mode="constant", value=0)
+    x_unf = x.unfold(dimension=2, size=bw, step=1).squeeze(1)  # (N,T,bw)
+    y = (x_unf * k.unsqueeze(1)).sum(dim=-1)                   # (N,T)
+    return (d * (residual ** 2)).mean() + conv_weight * (y ** 2).mean()
 
 
 def smoothness_penalty(d: torch.Tensor) -> torch.Tensor:
@@ -684,19 +672,15 @@ def smoothness_penalty(d: torch.Tensor) -> torch.Tensor:
 @dataclass
 class HorizonSample:
     pred_len: int
-    mask: torch.Tensor  # (N, pred_len_max) with 1 on valid steps
+    mask: torch.Tensor  # (N, pred_len_max)
 
 
 def sample_horizon(pred_len_max: int, choices: Sequence[int], device, N: int) -> HorizonSample:
-    """
-    Training-time helper:
-      - choose a horizon H from choices (<= pred_len_max)
-      - return a mask for first H steps
-    """
     valid = [c for c in choices if c <= pred_len_max]
     if not valid:
         valid = [pred_len_max]
-    H = int(valid[torch.randint(0, len(valid), (1,)).item()])
+    idx = torch.randint(0, len(valid), (1,), device=device).item()
+    H = int(valid[idx])
     mask = torch.zeros(N, pred_len_max, device=device)
     mask[:, :H] = 1.0
     return HorizonSample(pred_len=H, mask=mask)
@@ -708,9 +692,8 @@ def sample_horizon(pred_len_max: int, choices: Sequence[int], device, N: int) ->
 class eSIKAE_CRF_Mix(nn.Module):
     """
     Same eSIKAE core, with:
-      - convenience: alpha(z) getter
-      - nothing in forward changes (kept minimal)
-    Channel mixing and HorizonPrecision are meant to be used in the training script.
+      - alpha(z) getter for conditioning
+      - latent_rollout for teacher forcing
     """
     def __init__(
         self,
@@ -783,7 +766,6 @@ class eSIKAE_CRF_Mix(nn.Module):
 
         self._base_dist = base_dist
 
-    # ---- core ----
     def _apply_latent_residual(self, z: torch.Tensor) -> torch.Tensor:
         if (not self.use_latent_residual) or (self.residual_head is None):
             return z
@@ -816,17 +798,11 @@ class eSIKAE_CRF_Mix(nn.Module):
         x_next = self.decode(z_next, use_residual=True)
         return x_next, z, z_next
 
-    # ---- extras for CRF conditioning ----
     def alpha(self, z: torch.Tensor) -> torch.Tensor:
-        """
-        Returns alpha(z) if residual-gated Koopman is used, else zeros.
-        Shape: (B,1)
-        """
         if hasattr(self.K, "gate") and isinstance(self.K.gate, AlphaGate):
             return self.K.gate(z)
         return torch.zeros(z.shape[0], 1, device=z.device, dtype=z.dtype)
 
-    # ---- regularizers / diagnostics ----
     def latent_residual_orthogonal_loss(self, z: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
         if (not self.use_latent_residual) or (self.residual_head is None):
             return torch.tensor(0.0, device=z.device)
@@ -849,11 +825,10 @@ class eSIKAE_CRF_Mix(nn.Module):
     ) -> torch.Tensor:
         z_curr = z0
         zs = []
-
         use_tf = (teacher_latents is not None) and (teacher_forcing_prob > 0.0) and self.training
+
         for t in range(steps):
             z_next_model = self.one_step_ahead(z_curr)
-
             if use_tf:
                 z_teacher_t = teacher_latents[:, t, :]
                 if teacher_forcing_prob >= 1.0:
@@ -904,7 +879,9 @@ __all__ = [
     "eSIKAE_CRF_Mix",
     "LowRankChannelMix",
     "HorizonPrecision",
-    "horizon_crf_loss",
+    "crf_tridiag_nll_from_logits",
+    "HorizonPrecisionPSD",
+    "horizon_psd_loss",
     "smoothness_penalty",
     "sample_horizon",
     "HorizonSample",
@@ -933,12 +910,18 @@ if __name__ == "__main__":
     xr = mixer.inverse(xm)
     print("channel mix recon error:", (x - xr).abs().max().item())
 
-    # CRF demo
+    # CRF-tridiag demo (this is the one matching your training loop expectation)
     pred_len = 336
-    prec = HorizonPrecision(cond_dim=model.latent_dim + 1, pred_len=pred_len, bw=7)
+    hp = HorizonPrecision(cond_dim=model.latent_dim + 1, pred_len=pred_len, hidden=128, use_offdiag=True)
     resid = torch.randn(32, pred_len)
     z0 = torch.randn(32, model.latent_dim)
     cond = torch.cat([z0, model.alpha(z0)], dim=-1)
-    k, d = prec(cond)
-    loss = horizon_crf_loss(resid, k, d, bw=prec.bw, conv_weight=0.5) + 1e-3 * smoothness_penalty(d)
-    print("crf loss:", float(loss))
+    out = hp(cond)
+    nll, dbg = crf_tridiag_nll_from_logits(resid, out["diag_logits"], out["off_logits"], smooth_w=1e-3)
+    print("crf nll:", float(nll), "dbg:", dbg)
+
+    # Optional PSD demo (kept)
+    hpsd = HorizonPrecisionPSD(cond_dim=model.latent_dim + 1, pred_len=pred_len, bw=7)
+    k, d = hpsd(cond)
+    loss_psd = horizon_psd_loss(resid, k, d, bw=7, conv_weight=0.5) + 1e-3 * smoothness_penalty(d)
+    print("psd loss:", float(loss_psd))
