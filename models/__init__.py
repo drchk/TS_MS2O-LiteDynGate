@@ -13,26 +13,45 @@ from .ms2o_lite_dyngate import MS2O_LiteDynGate
 # Legacy eSIKAE (old file)
 from .esikai import eSIKAE
 
-# NEW: eSIKAE + Koopman-CRF + Low-rank Channel Mixing utilities (new file)
+# ============================================================
+# NEW: eSIKAE + Koopman-CRF + Low-rank Channel Mixing utilities
+# File: models/esikai_crfmix.py
+#
+# Robust import: import module first, then getattr symbols.
+# This prevents "cannot import name ..." masking the REAL error.
+# ============================================================
+eSIKAE_CRF_Mix = None
+LowRankChannelMix = None
+HorizonPrecision = None
+horizon_crf_loss = None
+smoothness_penalty = None
+sample_horizon = None
+HorizonSample = None
+
 try:
-    # file name you should save as: models/esikai_crfmix.py
-    from .esikai_crfmix import (
-        eSIKAE_CRF_Mix,
-        LowRankChannelMix,
-        HorizonPrecision,
-        horizon_crf_loss,
-        smoothness_penalty,
-        sample_horizon,
-        HorizonSample,
-    )
+    from . import esikai_crfmix as _crfmix
+
+    eSIKAE_CRF_Mix      = getattr(_crfmix, "eSIKAE_CRF_Mix", None)
+    LowRankChannelMix   = getattr(_crfmix, "LowRankChannelMix", None)
+    HorizonPrecision    = getattr(_crfmix, "HorizonPrecision", None)
+    horizon_crf_loss    = getattr(_crfmix, "horizon_crf_loss", None)
+    smoothness_penalty  = getattr(_crfmix, "smoothness_penalty", None)
+    sample_horizon      = getattr(_crfmix, "sample_horizon", None)
+    HorizonSample       = getattr(_crfmix, "HorizonSample", None)
+
+    missing = [name for name, obj in [
+        ("eSIKAE_CRF_Mix", eSIKAE_CRF_Mix),
+        ("LowRankChannelMix", LowRankChannelMix),
+        ("HorizonPrecision", HorizonPrecision),
+        ("horizon_crf_loss", horizon_crf_loss),
+        ("smoothness_penalty", smoothness_penalty),
+        ("sample_horizon", sample_horizon),
+        ("HorizonSample", HorizonSample),
+    ] if obj is None]
+    if missing:
+        print("⚠️ esikai_crfmix imported, but missing symbols:", missing)
+
 except Exception as e:
-    eSIKAE_CRF_Mix = None
-    LowRankChannelMix = None
-    HorizonPrecision = None
-    horizon_crf_loss = None
-    smoothness_penalty = None
-    sample_horizon = None
-    HorizonSample = None
     print("Failed to import eSIKAE_CRF_Mix stack:", repr(e))
 
 # NEW: Phase-Locked Structured Koopman Forecaster (PLSK-Forecaster)
